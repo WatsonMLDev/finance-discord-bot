@@ -37,3 +37,13 @@ _Avoid_: Tag, star, alert
 **Recognition Pattern**:
 A durable classification rule learned from past user explanations so recurring transactions or Internal Transfers are organized automatically without asking again.
 _Avoid_: Heuristic, filter, memory
+
+### Assistant Context
+
+**Method**:
+The shared, read-only collection of playbooks, templates, and instructions that defines how the assistant organizes and evaluates financial activity.
+_Avoid_: Harness, prompt library, runtime folder
+
+**Vault**:
+The user's private collection of personal financial rules—such as learned Recognition Patterns, budget definitions, and privacy exclusions—kept strictly separate from the shared Method.
+_Avoid_: Instance, personal repo, data directory
