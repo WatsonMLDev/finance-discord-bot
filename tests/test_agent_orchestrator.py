@@ -271,3 +271,90 @@ def test_orchestrator_parks_tier3_conflict_and_discards_write_intents(
     assert updated_session is not None
     assert updated_session.status == "parked"
     assert updated_session.proposal_id == res.commit_outcome.proposal_id
+
+
+def test_orchestrator_docker_dood_stages_workspace_socket_and_method_inside_run_dir(
+    isolated_pg_db: IsolatedDatabase,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from finance_bot.sandbox.runtime import DockerSandboxRuntime
+
+    apply_migrations(
+        isolated_pg_db.admin_dsn,
+        ro_role=isolated_pg_db.ro_role,
+        ro_password=isolated_pg_db.ro_password,
+    )
+    vault_dir = tmp_path / "vault"
+    init_vault(vault_dir)
+
+    run_dir = tmp_path / "r"
+    monkeypatch.setenv("FINANCE_RUN_DIR", str(run_dir))
+    monkeypatch.delenv("FINANCE_HOST_METHOD_DIR", raising=False)
+
+    captured: list[dict[str, Path | None]] = []
+
+    class _SpyDockerRuntime(DockerSandboxRuntime):
+        def __init__(self) -> None:
+            super().__init__(image="python:3.12-slim", oci_runtime="runc")
+
+        def open_session(
+            self,
+            workspace_dir: Path,
+            uds_socket_path: Path,
+            *,
+            method_dir: Path | None = None,
+        ):
+            captured.append(
+                {
+                    "workspace_dir": Path(workspace_dir).resolve(),
+                    "uds_socket_path": Path(uds_socket_path).resolve(),
+                    "method_dir": Path(method_dir).resolve() if method_dir is not None else None,
+                    "method_agents_exists": (Path(workspace_dir) / "method" / "AGENTS.md").is_file(),
+                }
+            )
+            return LocalSubprocessRuntime().open_session(
+                workspace_dir,
+                uds_socket_path,
+                method_dir=method_dir,
+            )
+
+    store = AgentSessionStore(isolated_pg_db.admin_dsn)
+    session = store.create_session(stage="chat")
+
+    orch = HostAgentOrchestrator(
+        admin_dsn=isolated_pg_db.admin_dsn,
+        ro_dsn=isolated_pg_db.ro_dsn,
+        vault_dir=vault_dir,
+        method_dir=default_method_dir(),
+        llm_client=FakeLLMClient([LLMResponse(content="Done.")]),
+        sandbox_runtime=_SpyDockerRuntime(),
+        auto_git_commit=False,
+    )
+    orch.run_turn(session_id=session.session_id, user_message="Hello")
+
+    assert len(captured) == 1
+    call = captured[0]
+    assert call["workspace_dir"].is_relative_to(run_dir.resolve())
+    assert call["uds_socket_path"].is_relative_to(run_dir.resolve())
+    assert call["method_agents_exists"] is True
+    assert call["method_dir"] == call["workspace_dir"] / "method"
+
+    # When FINANCE_HOST_METHOD_DIR is explicitly set, mount that host path directly
+    host_method = tmp_path / "host-method"
+    host_method.mkdir()
+    monkeypatch.setenv("FINANCE_HOST_METHOD_DIR", str(host_method))
+
+    orch2 = HostAgentOrchestrator(
+        admin_dsn=isolated_pg_db.admin_dsn,
+        ro_dsn=isolated_pg_db.ro_dsn,
+        vault_dir=vault_dir,
+        method_dir=default_method_dir(),
+        llm_client=FakeLLMClient([LLMResponse(content="Done 2.")]),
+        sandbox_runtime=_SpyDockerRuntime(),
+        auto_git_commit=False,
+    )
+    orch2.run_turn(session_id=session.session_id, user_message="Hello 2")
+    assert len(captured) == 2
+    assert captured[1]["method_dir"] == host_method.resolve()
+

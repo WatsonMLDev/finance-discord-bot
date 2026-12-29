@@ -228,7 +228,7 @@ def _check_method_dir(method_dir: Path | str | None) -> HealthCheckItem:
     if not root.is_dir():
         return HealthCheckItem("method_dir", False, f"Method directory not found: {root}")
     required = (
-        root / "CLAUDE.md",
+        root / "AGENTS.md",
         root / "check.md",
         root / "_tools" / "ledger_query.py",
         root / "_tools" / "ledger_mutate.py",

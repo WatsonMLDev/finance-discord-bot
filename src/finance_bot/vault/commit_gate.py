@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import difflib
 import os
 from pathlib import Path
@@ -215,6 +215,60 @@ class VaultCommitGate:
         self.admin_dsn = admin_dsn
         self.validator = validator or VaultValidator()
         self.auto_git_commit = auto_git_commit
+
+    def _apply_rollback_pattern_disables(
+        self,
+        *,
+        cur: psycopg.Cursor[dict[str, Any]],
+        write_intents: Sequence[WriteIntent],
+        live_contents: dict[str, str],
+        final_writes: dict[str, str],
+        final_deletes: list[str],
+    ) -> None:
+        """Disable matching Vault/patterns/<slug>.md files for rollback-pattern intents."""
+        rollback_intents = [i for i in write_intents if i.action == "rollback-pattern"]
+        if not rollback_intents:
+            return
+
+        from finance_bot.patterns.models import (
+            parse_pattern_markdown,
+            render_pattern_markdown,
+        )
+        from finance_bot.patterns.rollback import find_pattern_file
+
+        for intent in rollback_intents:
+            resolved_ref = intent.params.get("pattern_ref") or intent.pattern_ref
+            if not resolved_ref and intent.params.get("batch_id"):
+                row = cur.execute(
+                    """
+                    SELECT pattern_ref
+                    FROM ledger_audit_log
+                    WHERE batch_id = %s AND pattern_ref IS NOT NULL
+                    LIMIT 1
+                    """,
+                    (intent.params["batch_id"],),
+                ).fetchone()
+                if row is not None:
+                    resolved_ref = str(row["pattern_ref"])
+            if not resolved_ref:
+                continue
+
+            pat_path = find_pattern_file(self.vault_dir, resolved_ref)
+            if pat_path is None:
+                continue
+            rel_path = pat_path.relative_to(self.vault_dir).as_posix()
+            if rel_path in final_deletes:
+                continue
+
+            current_text = final_writes.get(rel_path) or live_contents.get(rel_path)
+            if current_text is None:
+                continue
+            try:
+                pat = parse_pattern_markdown(current_text, rel_path=rel_path)
+            except ValueError:
+                continue
+            if pat.status != "disabled":
+                final_writes[rel_path] = render_pattern_markdown(replace(pat, status="disabled"))
 
     def _park_tier3(
         self,
@@ -439,6 +493,17 @@ class VaultCommitGate:
                                 base_rev=staged.base_rev,
                                 live_rev=live_rev,
                             )
+
+                    # For any rollback-pattern write-intent, ensure the matching live Vault
+                    # pattern file is also set to status: disabled inside the same commit gate
+                    # transaction (unless already disabled in final_writes or deleted).
+                    self._apply_rollback_pattern_disables(
+                        cur=cur,
+                        write_intents=write_intents,
+                        live_contents=live_contents,
+                        final_writes=final_writes,
+                        final_deletes=final_deletes,
+                    )
 
                     # Build temporary merged live Vault tree and run live-tree check.md validator
                     with tempfile.TemporaryDirectory(prefix="vault-validate-") as tmp_dir:

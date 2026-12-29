@@ -322,3 +322,151 @@ def test_inquiry_triggers_preserve_drift_and_transfer_candidates_and_cap_threads
     existing_pairs = {(d.entry_id, d.kind) for d in result.existing}
     assert (e_drift, "ambiguous_hold_match") in existing_pairs
     assert (e_weak_xfer, "transfer_candidate") in existing_pairs
+
+
+def test_plaid_sync_hold_drift_and_ambiguous_not_duplicated_by_inquiry_triggers(
+    isolated_pg_db: IsolatedDatabase,
+) -> None:
+    from finance_bot.plaid.sync import sync_plaid_item
+
+    apply_migrations(
+        isolated_pg_db.admin_dsn,
+        ro_role=isolated_pg_db.ro_role,
+        ro_password=isolated_pg_db.ro_password,
+    )
+
+    class _FakePlaidClient:
+        def __init__(self) -> None:
+            self._call = 0
+
+        def accounts_get(self, access_token: str) -> dict:
+            return {
+                "item": {"institution_id": "ins_1"},
+                "accounts": [
+                    {
+                        "account_id": "acc_card",
+                        "name": "Everyday Card",
+                        "mask": "4242",
+                        "type": "credit",
+                        "subtype": "credit card",
+                        "balances": {"current": 500.0, "available": 4500.0, "iso_currency_code": "USD"},
+                    }
+                ],
+            }
+
+        def transactions_sync(
+            self,
+            access_token: str,
+            cursor: str | None = None,
+            count: int = 500,
+            include_original_description: bool = True,
+        ) -> dict:
+            self._call += 1
+            if self._call == 1:
+                # Batch 1: pending holds (1 for drift, 2 identical for ambiguous match)
+                return {
+                    "added": [
+                        {
+                            "transaction_id": "hold_drift_1",
+                            "account_id": "acc_card",
+                            "pending": True,
+                            "amount": 50.00,
+                            "date": "2026-03-10",
+                            "authorized_date": "2026-03-10",
+                            "name": "BISTRO CAFE",
+                            "merchant_name": "Bistro Cafe",
+                        },
+                        {
+                            "transaction_id": "hold_ambig_1",
+                            "account_id": "acc_card",
+                            "pending": True,
+                            "amount": 120.00,
+                            "date": "2026-03-11",
+                            "authorized_date": "2026-03-11",
+                            "name": "CORNER MARKET",
+                            "merchant_name": "Corner Market",
+                        },
+                        {
+                            "transaction_id": "hold_ambig_2",
+                            "account_id": "acc_card",
+                            "pending": True,
+                            "amount": 120.00,
+                            "date": "2026-03-11",
+                            "authorized_date": "2026-03-11",
+                            "name": "CORNER MARKET",
+                            "merchant_name": "Corner Market",
+                        },
+                    ],
+                    "modified": [],
+                    "removed": [],
+                    "next_cursor": "cur_1",
+                    "has_more": False,
+                }
+            # Batch 2: posted transactions triggering hold_drift_out_of_tolerance & hold_reconciliation_ambiguous
+            return {
+                "added": [
+                    {
+                        "transaction_id": "posted_drift_1",
+                        "account_id": "acc_card",
+                        "pending": False,
+                        "amount": 140.00,  # >25% drift from $50 hold, also >= $100 threshold
+                        "date": "2026-03-11",
+                        "authorized_date": "2026-03-10",
+                        "name": "BISTRO CAFE",
+                        "merchant_name": "Bistro Cafe",
+                        "personal_finance_category": {"confidence_level": "LOW"},
+                    },
+                    {
+                        "transaction_id": "posted_ambig_1",
+                        "account_id": "acc_card",
+                        "pending": False,
+                        "amount": 120.00,  # >= $100 threshold, matches 2 pending holds
+                        "date": "2026-03-12",
+                        "authorized_date": "2026-03-11",
+                        "name": "CORNER MARKET",
+                        "merchant_name": "Corner Market",
+                        "personal_finance_category": {"confidence_level": "LOW"},
+                    },
+                ],
+                "modified": [],
+                "removed": [],
+                "next_cursor": "cur_2",
+                "has_more": False,
+            }
+
+    client = _FakePlaidClient()
+    sync_plaid_item(
+        isolated_pg_db.admin_dsn,
+        client,
+        item_id="item_1",
+        access_token="tok_1",
+        institution_name="Example Bank",
+    )
+    sync_plaid_item(
+        isolated_pg_db.admin_dsn,
+        client,
+        item_id="item_1",
+        access_token="tok_1",
+        institution_name="Example Bank",
+    )
+
+    result = evaluate_inquiry_triggers(isolated_pg_db.admin_dsn, RulesConfig())
+
+    assert result.opened == ()
+    existing_kinds = {d.kind for d in result.existing}
+    assert existing_kinds == {"hold_drift_out_of_tolerance", "hold_reconciliation_ambiguous"}
+
+    with psycopg.connect(isolated_pg_db.admin_dsn) as conn:
+        rows = conn.execute(
+            """
+            SELECT e.plaid_transaction_id, i.kind, i.status
+            FROM inquiries i
+            JOIN ledger_entries e ON e.entry_id = i.entry_id
+            ORDER BY e.plaid_transaction_id, i.kind
+            """
+        ).fetchall()
+    assert rows == [
+        ("posted_ambig_1", "hold_reconciliation_ambiguous", "open"),
+        ("posted_drift_1", "hold_drift_out_of_tolerance", "open"),
+    ]
+

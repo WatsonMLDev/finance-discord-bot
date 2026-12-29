@@ -71,10 +71,14 @@ services:
       FINANCE_RO_ROLE: ${FINANCE_RO_ROLE:-finance_ro}
       FINANCE_VAULT_DIR: /vault
       FINANCE_METHOD_DIR: /app/method
+      FINANCE_RUN_DIR: ${FINANCE_RUN_DIR:-/tmp/finance-bot-run}
+      FINANCE_HOST_METHOD_DIR: ${FINANCE_HOST_METHOD_DIR:-}
       FINANCE_SANDBOX_RUNTIME: ${FINANCE_SANDBOX_RUNTIME:-auto}
       FINANCE_SANDBOX_IMAGE: ${FINANCE_SANDBOX_IMAGE:-python:3.12-slim}
       PLAID_CLIENT_ID: ${PLAID_CLIENT_ID:-}
       PLAID_SECRET: ${PLAID_SECRET:-}
+      PLAID_ACCESS_TOKEN: ${PLAID_ACCESS_TOKEN:-}
+      PLAID_ITEM_ID: ${PLAID_ITEM_ID:-}
       PLAID_ENV: ${PLAID_ENV:-production}
       DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
       DISCORD_INQUIRIES_CHANNEL_ID: ${DISCORD_INQUIRIES_CHANNEL_ID:-}
@@ -91,6 +95,7 @@ services:
       GEMINI_FALLBACK_COOLDOWN_SECONDS: ${GEMINI_FALLBACK_COOLDOWN_SECONDS:-60}
     volumes:
       - ${FINANCE_VAULT_DIR:-./examples/vault}:/vault:rw
+      - ${FINANCE_RUN_DIR:-/tmp/finance-bot-run}:${FINANCE_RUN_DIR:-/tmp/finance-bot-run}:rw
       - /var/run/docker.sock:/var/run/docker.sock
     command: ["bot", "run"]
     healthcheck:
@@ -120,7 +125,12 @@ services:
       FINANCE_VAULT_DIR: /vault
       PLAID_CLIENT_ID: ${PLAID_CLIENT_ID:-}
       PLAID_SECRET: ${PLAID_SECRET:-}
+      PLAID_ACCESS_TOKEN: ${PLAID_ACCESS_TOKEN:-}
+      PLAID_ITEM_ID: ${PLAID_ITEM_ID:-}
       PLAID_ENV: ${PLAID_ENV:-production}
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
+      DISCORD_INQUIRIES_CHANNEL_ID: ${DISCORD_INQUIRIES_CHANNEL_ID:-}
+      DISCORD_DIGESTS_CHANNEL_ID: ${DISCORD_DIGESTS_CHANNEL_ID:-}
       FINANCE_SYNC_INTERVAL_SECONDS: ${FINANCE_SYNC_INTERVAL_SECONDS:-3600}
     volumes:
       - ${FINANCE_VAULT_DIR:-./examples/vault}:/vault:rw
@@ -128,7 +138,7 @@ services:
     command:
       - |
         while true; do
-          finance-bot sync --vault-dir /vault || true
+          finance-bot sync --vault-dir /vault --post-discord || true
           sleep "${FINANCE_SYNC_INTERVAL_SECONDS:-3600}"
         done
 

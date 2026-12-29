@@ -13,12 +13,20 @@ from psycopg.types.json import Jsonb
 
 from finance_bot.budget.config import RulesConfig
 
+INQUIRY_KIND_HOLD_AMBIGUOUS = "hold_reconciliation_ambiguous"
+INQUIRY_KIND_HOLD_DRIFT = "hold_drift_out_of_tolerance"
+INQUIRY_KIND_TRANSFER_CANDIDATE = "transfer_candidate"
+INQUIRY_KIND_REMOVED_HOLD_WITH_CONTEXT = "removed_hold_with_context"
+
 PRESERVED_INQUIRY_KINDS: frozenset[str] = frozenset(
     {
+        INQUIRY_KIND_HOLD_AMBIGUOUS,
+        INQUIRY_KIND_HOLD_DRIFT,
+        INQUIRY_KIND_TRANSFER_CANDIDATE,
+        INQUIRY_KIND_REMOVED_HOLD_WITH_CONTEXT,
+        # Legacy aliases preserved for backwards compatibility
         "ambiguous_hold_match",
         "hold_drift",
-        "transfer_candidate",
-        "removed_hold_with_context",
     }
 )
 

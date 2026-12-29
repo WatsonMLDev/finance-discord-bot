@@ -80,12 +80,25 @@ def main() -> None:
         help="Maximum rows to return (default 200, max 1000)",
     )
     parser.add_argument(
+        "--query",
+        dest="query_flag",
+        default=None,
+        help="Read-only SQL query string (or '-' to read from stdin)",
+    )
+    parser.add_argument(
         "query",
+        nargs="?",
+        default=None,
         help="Read-only SQL query string (or '-' to read from stdin)",
     )
 
     args = parser.parse_args()
-    query = sys.stdin.read() if args.query == "-" else args.query
+    raw_query = args.query_flag if args.query_flag is not None else args.query
+    if raw_query is None:
+        parser.error("a SQL query is required (pass as positional argument or via --query)")
+    if args.query_flag is not None and args.query is not None:
+        parser.error("specify the SQL query either positionally or via --query, not both")
+    query = sys.stdin.read() if raw_query == "-" else raw_query
     sock = resolve_socket_path(args.socket)
     result = call_host(sock, "POST", "/sql_read", {"query": query, "limit": args.limit})
     print(json.dumps(result, indent=2))

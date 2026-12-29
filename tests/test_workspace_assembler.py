@@ -66,7 +66,7 @@ def test_workspace_assembler_stages_snapshot_records_hashes_and_hides_host_paths
         assert "_meta/keep-out.txt" in staged.base_hashes
 
         # Method files are present and read-only; NOT tracked in Vault base_hashes
-        assert (staged.staged_dir / "method" / "CLAUDE.md").is_file()
+        assert (staged.staged_dir / "method" / "AGENTS.md").is_file()
         assert (staged.staged_dir / "method" / "CONTEXT.md").is_file()
         assert (staged.staged_dir / "method" / "check.md").is_file()
         assert (staged.staged_dir / "method" / "_tools" / "ledger_query.py").is_file()
@@ -74,7 +74,7 @@ def test_workspace_assembler_stages_snapshot_records_hashes_and_hides_host_paths
 
         # Attempting to write to staged read-only method file fails
         with pytest.raises(PermissionError):
-            (staged.staged_dir / "method" / "CLAUDE.md").write_text("tamper", encoding="utf-8")
+            (staged.staged_dir / "method" / "AGENTS.md").write_text("tamper", encoding="utf-8")
 
         # Projected ledger context is present and hides host paths
         ctx_file = staged.staged_dir / "context" / "ledger_context.json"

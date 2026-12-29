@@ -196,6 +196,15 @@ def test_sql_read_executes_under_ro_role_with_guards_and_socket_permissions(
         assert data["rows"][0]["linked_account_id"] == "acc_cc"
         assert data["rows"][1]["mask"] == "1234"
 
+        # 1b. Basic SELECT also succeeds via --query flag form
+        proc_flag = _run_tool(
+            "sql_read.py",
+            ["--query", "SELECT linked_account_id FROM linked_accounts ORDER BY linked_account_id"],
+            socket_path=sock_path,
+        )
+        assert proc_flag.returncode == 0, proc_flag.stderr
+        assert json.loads(proc_flag.stdout)["row_count"] == 2
+
         # 2. Verify READ ONLY transaction & 5000ms statement_timeout via --socket flag
         proc_cfg = _run_tool(
             "sql_read.py",

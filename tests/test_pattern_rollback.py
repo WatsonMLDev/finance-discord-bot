@@ -386,8 +386,19 @@ def test_ledger_mutate_cli_rollback_pattern_dry_run_and_staged_over_uds(
             staged.cleanup()
         assert outcome.committed is True
         assert outcome.intents_applied == 1
+        assert outcome.new_rev == 1
+        assert "patterns/acme-coffee-roasters.md" in outcome.files_committed
+
+    # Live Vault pattern file MUST be disabled atomically inside the commit gate
+    reloaded = load_pattern_file(
+        vault_dir / "patterns" / "acme-coffee-roasters.md",
+        vault_root=vault_dir,
+    )
+    assert reloaded.status == "disabled"
 
     with psycopg.connect(isolated_pg_db.admin_dsn, row_factory=dict_row) as conn:
+        rev_row = conn.execute("SELECT rev FROM vault_state WHERE id = 1").fetchone()
+        assert rev_row is not None and int(rev_row["rev"]) == 1
         row = conn.execute(
             "SELECT category, classified_by, pattern_ref FROM ledger_entries WHERE entry_id = %s",
             (e1,),

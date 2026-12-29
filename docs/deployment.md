@@ -18,8 +18,9 @@ chmod 600 .env
 Fill in:
 - **Postgres**: `POSTGRES_PASSWORD`, `DATABASE_URL`, `FINANCE_RO_PASSWORD`, `DATABASE_RO_URL`
 - **External Vault path**: `FINANCE_VAULT_DIR=/srv/finance-vault`
+- **Shared sandbox run directory (Docker-out-of-Docker)**: `FINANCE_RUN_DIR=/tmp/finance-bot-run` (mounted at the exact same path on the host and inside the `bot` container so per-turn staged workspaces, copied read-only `method/`, and per-run UDS sockets resolve identically on the host Docker daemon; optionally set `FINANCE_HOST_METHOD_DIR` to bind-mount a host `method/` checkout directly)
 - **Sandbox runtime**: `FINANCE_SANDBOX_RUNTIME=auto` (or `runsc` on a gVisor-enabled Linux VM; `runc` in dev/CI)
-- **Plaid (host-only)**: `PLAID_CLIENT_ID`, `PLAID_SECRET`, `PLAID_ENV`
+- **Plaid (host-only)**: `PLAID_CLIENT_ID`, `PLAID_SECRET`, `PLAID_ACCESS_TOKEN`, `PLAID_ITEM_ID`, `PLAID_ENV`
 - **Discord 4-channel topology**: `DISCORD_BOT_TOKEN`, `DISCORD_INQUIRIES_CHANNEL_ID`, `DISCORD_VAULT_CONFLICTS_CHANNEL_ID`, `DISCORD_DIGESTS_CHANNEL_ID`, `DISCORD_CHAT_CHANNEL_ID`
 - **Google Gemini LLM (host-only)**:
   - Primary key: `GEMINI_API_KEY` (e.g., free tier)
@@ -137,14 +138,14 @@ docker compose --profile scheduler up -d
 Run one-shot commands against the running stack via systemd timers (or `cron`):
 
 ```bash
-# Hourly sync reconciliation
-docker compose exec -T bot finance-bot sync --vault-dir /vault
+# Hourly sync reconciliation (Plaid sync + pattern matching + inquiry triggers + #inquiries threads)
+docker compose exec -T bot finance-bot sync --vault-dir /vault --post-discord
 
 # Weekly spending snapshot (e.g. Sundays 18:00)
-docker compose exec -T bot finance-bot digest weekly --vault-dir /vault
+docker compose exec -T bot finance-bot digest weekly --vault-dir /vault --post-discord
 
 # Monthly close-out digest (e.g. 1st of month)
-docker compose exec -T bot finance-bot digest monthly --vault-dir /vault --year "$(date -d 'yesterday' +%Y)" --month "$(date -d 'yesterday' +%m)"
+docker compose exec -T bot finance-bot digest monthly --vault-dir /vault --year "$(date -d 'yesterday' +%Y)" --month "$(date -d 'yesterday' +%m)" --post-discord
 ```
 
 ## 6. Running the Docker Sandbox Smoke Suite

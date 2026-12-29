@@ -14,6 +14,8 @@ from typing import Any
 
 import psycopg
 
+from finance_bot.config import default_run_dir
+
 # Shared 64-bit Postgres advisory lock key for Vault snapshot & commit gate.
 VAULT_ADVISORY_LOCK_KEY: int = 0x5641554C54
 
@@ -167,7 +169,11 @@ class WorkspaceAssembler:
         self.vault_dir = Path(vault_dir).resolve()
         self.method_dir = Path(method_dir).resolve()
         self.admin_dsn = admin_dsn
-        self.staging_root = Path(staging_root).resolve() if staging_root is not None else None
+        if staging_root is not None:
+            self.staging_root: Path | None = Path(staging_root).resolve()
+        else:
+            run_dir = default_run_dir()
+            self.staging_root = (run_dir / "workspaces") if run_dir is not None else None
 
     def stage(
         self,

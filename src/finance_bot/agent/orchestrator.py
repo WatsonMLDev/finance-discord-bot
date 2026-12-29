@@ -10,6 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from finance_bot.agent.session_store import AgentSessionStore, AgentTurn
+from finance_bot.config import default_host_method_dir, default_run_dir
 from finance_bot.llm.client import LLMClient, LLMMessage
 from finance_bot.sandbox.runtime import DockerSandboxRuntime, SandboxRuntime
 from finance_bot.uds.intents import WriteIntent
@@ -92,7 +93,7 @@ def load_progressive_icm_prompt(
     """Assemble progressive ICM system prompt: Layer 0 router + CONTEXT.md + stage CONTEXT.md."""
     sections: list[str] = []
     candidates = [
-        method_dir / "CLAUDE.md",
+        method_dir / "AGENTS.md",
         method_dir / "CONTEXT.md",
         method_dir / "stages" / stage / "CONTEXT.md",
     ]
@@ -130,6 +131,8 @@ class HostAgentOrchestrator:
         commit_gate: VaultCommitGate | None = None,
         max_tool_steps: int = 12,
         auto_git_commit: bool = True,
+        run_dir: Path | str | None = None,
+        host_method_dir: Path | str | None = None,
     ) -> None:
         self.admin_dsn = admin_dsn
         self.ro_dsn = ro_dsn
@@ -138,12 +141,21 @@ class HostAgentOrchestrator:
         self.llm_client = llm_client
         self.sandbox_runtime = sandbox_runtime
         self.max_tool_steps = max(1, int(max_tool_steps))
+        self.run_dir: Path | None = (
+            Path(run_dir).expanduser().resolve() if run_dir is not None else default_run_dir()
+        )
+        self.host_method_dir: Path | None = (
+            Path(host_method_dir).expanduser().resolve()
+            if host_method_dir is not None
+            else default_host_method_dir()
+        )
 
         self.session_store = AgentSessionStore(admin_dsn)
         self.assembler = WorkspaceAssembler(
             vault_dir=self.vault_dir,
             method_dir=self.method_dir,
             admin_dsn=self.admin_dsn,
+            staging_root=(self.run_dir / "workspaces") if self.run_dir is not None else None,
         )
         self.commit_gate = commit_gate or VaultCommitGate(
             vault_dir=self.vault_dir,
@@ -173,6 +185,12 @@ class HostAgentOrchestrator:
         )
 
         use_docker_ro_mount = isinstance(self.sandbox_runtime, DockerSandboxRuntime)
+        # In Docker-out-of-Docker mode (FINANCE_RUN_DIR set without FINANCE_HOST_METHOD_DIR),
+        # copy method/ read-only inside the staged workspace (which lives on the shared host
+        # FINANCE_RUN_DIR path) and bind-mount that copy read-only into the sandbox container.
+        copy_method_into_stage = (not use_docker_ro_mount) or (
+            self.run_dir is not None and self.host_method_dir is None
+        )
         attempt_state: dict[str, Any] = {
             "reply_text": "",
             "transcript": [],
@@ -187,8 +205,17 @@ class HostAgentOrchestrator:
             ]
             reply_text = ""
 
-            with tempfile.TemporaryDirectory(prefix=f"uds-{effective_run_id}-") as sock_dir:
-                socket_path = Path(sock_dir) / "helper.sock"
+            sock_parent: str | None = None
+            if self.run_dir is not None:
+                sock_parent_path = self.run_dir / "s"
+                sock_parent_path.mkdir(parents=True, exist_ok=True)
+                sock_parent = str(sock_parent_path)
+
+            with tempfile.TemporaryDirectory(
+                prefix="u-",
+                dir=sock_parent,
+            ) as sock_dir:
+                socket_path = Path(sock_dir) / "t.sock"
                 with HostToolServer(
                     socket_path=socket_path,
                     admin_dsn=self.admin_dsn,
@@ -196,7 +223,14 @@ class HostAgentOrchestrator:
                     run_id=effective_run_id,
                     vault_dir=staged.staged_dir,
                 ) as tool_server:
-                    method_mount = self.method_dir if use_docker_ro_mount else None
+                    if not use_docker_ro_mount:
+                        method_mount: Path | None = None
+                    elif self.host_method_dir is not None:
+                        method_mount = self.host_method_dir
+                    elif copy_method_into_stage:
+                        method_mount = staged.staged_dir / "method"
+                    else:
+                        method_mount = self.method_dir
                     with self.sandbox_runtime.open_session(
                         staged.staged_dir,
                         socket_path,
@@ -279,7 +313,7 @@ class HostAgentOrchestrator:
             stage=session.stage,
             turn_fn=_execute_attempt,
             ledger_context=ledger_context,
-            copy_method_readonly=not use_docker_ro_mount,
+            copy_method_readonly=copy_method_into_stage,
         )
 
         transcript_records: tuple[ToolExecutionRecord, ...] = tuple(attempt_state["transcript"])

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date
 import json
 import os
+from pathlib import Path
 import sys
+from typing import Any
 
 from finance_bot.config import (
     default_database_url,
@@ -72,10 +75,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Override Method templates directory",
     )
 
-    # sync subcommand (pattern matching + inquiry trigger evaluation)
+    # sync subcommand (Plaid sync + pattern matching + inquiry trigger evaluation + optional Discord posting)
     sync_parser = subparsers.add_parser(
         "sync",
-        help="Run Recognition Pattern matching and Inquiry trigger evaluation",
+        help="Run Plaid sync (when configured), Recognition Pattern matching, and Inquiry trigger evaluation",
     )
     sync_parser.add_argument(
         "--database-url",
@@ -86,6 +89,22 @@ def _build_parser() -> argparse.ArgumentParser:
         "--vault-dir",
         default=None,
         help="Private Vault directory (default: FINANCE_VAULT_DIR env var)",
+    )
+    sync_parser.add_argument("--plaid-client-id", default=os.environ.get("PLAID_CLIENT_ID"))
+    sync_parser.add_argument("--plaid-secret", default=os.environ.get("PLAID_SECRET"))
+    sync_parser.add_argument("--plaid-access-token", default=os.environ.get("PLAID_ACCESS_TOKEN"))
+    sync_parser.add_argument("--plaid-item-id", default=os.environ.get("PLAID_ITEM_ID"))
+    sync_parser.add_argument("--plaid-env", default=os.environ.get("PLAID_ENV", "production"))
+    sync_parser.add_argument("--plaid-institution-name", default=os.environ.get("PLAID_INSTITUTION_NAME"))
+    sync_parser.add_argument(
+        "--post-discord",
+        action="store_true",
+        help="Post unposted #inquiries threads to Discord via REST API",
+    )
+    sync_parser.add_argument(
+        "--inquiries-channel-id",
+        default=os.environ.get("DISCORD_INQUIRIES_CHANNEL_ID"),
+        help="Override Discord #inquiries channel ID (default: DISCORD_INQUIRIES_CHANNEL_ID)",
     )
 
     # digest subcommand (weekly / monthly)
@@ -100,6 +119,16 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Snapshot date YYYY-MM-DD (default: today)",
     )
+    weekly_parser.add_argument(
+        "--post-discord",
+        action="store_true",
+        help="Post the rendered weekly digest to #digests via Discord REST API",
+    )
+    weekly_parser.add_argument(
+        "--digests-channel-id",
+        default=os.environ.get("DISCORD_DIGESTS_CHANNEL_ID"),
+        help="Override Discord #digests channel ID (default: DISCORD_DIGESTS_CHANNEL_ID)",
+    )
 
     monthly_parser = digest_sub.add_parser("monthly", help="Generate monthly close-out digest")
     monthly_parser.add_argument("--database-url", default=default_database_url())
@@ -110,6 +139,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "--as-of",
         default=None,
         help="Pattern health as-of date YYYY-MM-DD (default: end of month)",
+    )
+    monthly_parser.add_argument(
+        "--post-discord",
+        action="store_true",
+        help="Post the rendered monthly digest to #digests via Discord REST API",
+    )
+    monthly_parser.add_argument(
+        "--digests-channel-id",
+        default=os.environ.get("DISCORD_DIGESTS_CHANNEL_ID"),
+        help="Override Discord #digests channel ID (default: DISCORD_DIGESTS_CHANNEL_ID)",
     )
 
     # bot subcommand
@@ -167,6 +206,158 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@dataclass(frozen=True)
+class SyncCommandResult:
+    """Combined result of `finance-bot sync`."""
+
+    sync_result: Any | None
+    pattern_result: Any
+    inquiry_result: Any
+    posted_threads: tuple[Any, ...] = ()
+    overflow_count: int = 0
+    overflow_message: Any | None = None
+
+
+def run_sync(
+    *,
+    database_url: str,
+    vault_dir: Path | str,
+    plaid_client: Any | None = None,
+    plaid_client_id: str | None = None,
+    plaid_secret: str | None = None,
+    plaid_access_token: str | None = None,
+    plaid_item_id: str | None = None,
+    plaid_env: str = "production",
+    plaid_institution_name: str | None = None,
+    post_discord: bool = False,
+    inquiries_channel_id: str | None = None,
+    discord_token: str | None = None,
+    discord_adapter: Any | None = None,
+) -> SyncCommandResult:
+    """Execute optional Plaid sync -> pattern matching -> inquiry triggers -> optional Discord posting."""
+    from finance_bot.budget.config import load_rules
+    from finance_bot.budget.inquiries import evaluate_inquiry_triggers
+    from finance_bot.patterns.matcher import apply_patterns_to_ledger
+    from finance_bot.patterns.models import load_patterns
+
+    sync_res = None
+    has_live_plaid_creds = all(
+        (
+            (plaid_client_id or "").strip(),
+            (plaid_secret or "").strip(),
+            (plaid_access_token or "").strip(),
+            (plaid_item_id or "").strip(),
+        )
+    )
+    if plaid_client is not None or has_live_plaid_creds:
+        from finance_bot.plaid.client import HttpPlaidClient
+        from finance_bot.plaid.sync import sync_plaid_item
+
+        client = plaid_client or HttpPlaidClient(
+            client_id=(plaid_client_id or "").strip(),
+            secret=(plaid_secret or "").strip(),
+            env=plaid_env,
+        )
+        item_id = (plaid_item_id or "").strip()
+        access_token = (plaid_access_token or "").strip()
+        if not item_id or not access_token:
+            raise ValueError("plaid_item_id and plaid_access_token are required when Plaid sync is enabled")
+        sync_res = sync_plaid_item(
+            database_url,
+            client,
+            item_id=item_id,
+            access_token=access_token,
+            institution_name=plaid_institution_name,
+        )
+
+    patterns = load_patterns(vault_dir, include_disabled=False)
+    pat_res = apply_patterns_to_ledger(database_url, patterns)
+    rules = load_rules(vault_dir)
+    inq_res = evaluate_inquiry_triggers(database_url, rules)
+
+    posted_threads: tuple[Any, ...] = ()
+    overflow_count = inq_res.overflow_count
+    overflow_msg = None
+
+    if post_discord:
+        from finance_bot.discord.adapter import DiscordRestAdapter
+        from finance_bot.discord.bot import post_unposted_inquiries
+
+        ch_id = (inquiries_channel_id or os.environ.get("DISCORD_INQUIRIES_CHANNEL_ID", "")).strip()
+        if not ch_id:
+            raise ValueError("DISCORD_INQUIRIES_CHANNEL_ID or --inquiries-channel-id is required for --post-discord")
+        adapter = discord_adapter
+        if adapter is None:
+            tok = (discord_token or os.environ.get("DISCORD_BOT_TOKEN", "")).strip()
+            if not tok:
+                raise ValueError("DISCORD_BOT_TOKEN is required for --post-discord")
+            adapter = DiscordRestAdapter(token=tok)
+        threads, overflow_count, overflow_msg = post_unposted_inquiries(
+            database_url,
+            adapter,
+            ch_id,
+            max_threads=rules.inquiry_thresholds.max_threads_per_sync,
+        )
+        posted_threads = tuple(threads)
+
+    return SyncCommandResult(
+        sync_result=sync_res,
+        pattern_result=pat_res,
+        inquiry_result=inq_res,
+        posted_threads=posted_threads,
+        overflow_count=overflow_count,
+        overflow_message=overflow_msg,
+    )
+
+
+def run_digest(
+    *,
+    kind: str,
+    database_url: str,
+    vault_dir: Path | str,
+    year: int | None = None,
+    month: int | None = None,
+    as_of: date | None = None,
+    post_discord: bool = False,
+    digests_channel_id: str | None = None,
+    discord_token: str | None = None,
+    discord_adapter: Any | None = None,
+) -> str:
+    """Render weekly or monthly digest markdown and optionally post it to #digests."""
+    from finance_bot.discord.digests import generate_monthly_digest, generate_weekly_digest
+
+    if kind == "weekly":
+        content = generate_weekly_digest(database_url, vault_dir, as_of=as_of)
+    elif kind == "monthly":
+        if year is None or month is None:
+            raise ValueError("monthly digest requires year and month")
+        content = generate_monthly_digest(
+            database_url,
+            vault_dir,
+            year=year,
+            month=month,
+            as_of=as_of,
+        )
+    else:
+        raise ValueError(f"Unsupported digest kind: {kind!r}")
+
+    if post_discord:
+        from finance_bot.discord.adapter import DiscordRestAdapter
+
+        ch_id = (digests_channel_id or os.environ.get("DISCORD_DIGESTS_CHANNEL_ID", "")).strip()
+        if not ch_id:
+            raise ValueError("DISCORD_DIGESTS_CHANNEL_ID or --digests-channel-id is required for --post-discord")
+        adapter = discord_adapter
+        if adapter is None:
+            tok = (discord_token or os.environ.get("DISCORD_BOT_TOKEN", "")).strip()
+            if not tok:
+                raise ValueError("DISCORD_BOT_TOKEN is required for --post-discord")
+            adapter = DiscordRestAdapter(token=tok)
+        adapter.post_message(ch_id, content)
+
+    return content
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -203,18 +394,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         if vault_dir is None:
             print("Error: --vault-dir or FINANCE_VAULT_DIR must be provided.", file=sys.stderr)
             return 2
-        from finance_bot.budget.config import load_rules
-        from finance_bot.budget.inquiries import evaluate_inquiry_triggers
-        from finance_bot.patterns.matcher import apply_patterns_to_ledger
-        from finance_bot.patterns.models import load_patterns
-
-        patterns = load_patterns(vault_dir, include_disabled=False)
-        pat_res = apply_patterns_to_ledger(args.database_url, patterns)
-        rules = load_rules(vault_dir)
-        inq_res = evaluate_inquiry_triggers(args.database_url, rules)
+        outcome = run_sync(
+            database_url=args.database_url,
+            vault_dir=vault_dir,
+            plaid_client_id=args.plaid_client_id,
+            plaid_secret=args.plaid_secret,
+            plaid_access_token=args.plaid_access_token,
+            plaid_item_id=args.plaid_item_id,
+            plaid_env=args.plaid_env,
+            plaid_institution_name=args.plaid_institution_name,
+            post_discord=args.post_discord,
+            inquiries_channel_id=args.inquiries_channel_id,
+        )
+        plaid_part = (
+            f"plaid_added={outcome.sync_result.total_added}, "
+            if outcome.sync_result is not None
+            else ""
+        )
+        discord_part = (
+            f", discord_threads_posted={len(outcome.posted_threads)}"
+            if args.post_discord
+            else ""
+        )
         print(
-            f"Sync reconciliation complete: patterns_classified={len(pat_res.classified)}, "
-            f"inquiries_opened={len(inq_res.opened)}, overflow={inq_res.overflow_count}"
+            f"Sync reconciliation complete: {plaid_part}"
+            f"patterns_classified={len(outcome.pattern_result.classified)}, "
+            f"inquiries_opened={len(outcome.inquiry_result.opened)}, "
+            f"overflow={outcome.overflow_count}{discord_part}"
         )
         return 0
 
@@ -223,21 +429,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         if vault_dir is None:
             print("Error: --vault-dir or FINANCE_VAULT_DIR must be provided.", file=sys.stderr)
             return 2
-        from finance_bot.discord.digests import generate_monthly_digest, generate_weekly_digest
-
+        as_of = date.fromisoformat(args.as_of) if args.as_of else None
         if args.digest_command == "weekly":
-            as_of = date.fromisoformat(args.as_of) if args.as_of else None
-            print(generate_weekly_digest(args.database_url, vault_dir, as_of=as_of))
+            print(
+                run_digest(
+                    kind="weekly",
+                    database_url=args.database_url,
+                    vault_dir=vault_dir,
+                    as_of=as_of,
+                    post_discord=args.post_discord,
+                    digests_channel_id=args.digests_channel_id,
+                )
+            )
             return 0
         if args.digest_command == "monthly":
-            as_of = date.fromisoformat(args.as_of) if args.as_of else None
             print(
-                generate_monthly_digest(
-                    args.database_url,
-                    vault_dir,
+                run_digest(
+                    kind="monthly",
+                    database_url=args.database_url,
+                    vault_dir=vault_dir,
                     year=args.year,
                     month=args.month,
                     as_of=as_of,
+                    post_discord=args.post_discord,
+                    digests_channel_id=args.digests_channel_id,
                 )
             )
             return 0

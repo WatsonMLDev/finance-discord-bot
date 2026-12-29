@@ -176,7 +176,7 @@ def test_docker_sandbox_runtime_container_per_turn_isolation_and_uds_access(
                     [
                         "python3",
                         "-c",
-                        "open('/workspace/method/CLAUDE.md', 'a').write('x')",
+                        "open('/workspace/method/AGENTS.md', 'a').write('x')",
                     ]
                 )
                 assert ro_res.returncode != 0

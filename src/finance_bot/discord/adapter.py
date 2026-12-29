@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+import json
 import os
 from typing import Any, Protocol, runtime_checkable
+import urllib.error
+import urllib.request
 
 
 @dataclass(frozen=True)
@@ -144,6 +147,89 @@ def _truncate_discord(text: str, limit: int = 1950) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 20].rstrip() + "\n... (truncated)"
+
+
+class DiscordRestAdapter:
+    """Stdlib Discord REST API v10 adapter for one-shot CLI posting (sync/digest)."""
+
+    def __init__(
+        self,
+        *,
+        token: str,
+        base_url: str = "https://discord.com/api/v10",
+        timeout_seconds: float = 30.0,
+    ) -> None:
+        self._token = token
+        self._base_url = base_url.rstrip("/")
+        self._timeout = timeout_seconds
+
+    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self._base_url}{path}",
+            data=data,
+            headers={
+                "Authorization": f"Bot {self._token}",
+                "Content-Type": "application/json",
+                "User-Agent": "finance-discord-bot/0.1",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(
+                f"Discord REST {path} failed with HTTP {exc.code}: {err_body}"
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Discord REST {path} network error: {exc.reason}") from exc
+
+    def post_message(self, channel_id: str, content: str) -> PostedMessage:
+        sent = self._post(
+            f"/channels/{channel_id}/messages",
+            {"content": _truncate_discord(content)},
+        )
+        return PostedMessage(
+            channel_id=str(channel_id),
+            message_id=str(sent["id"]),
+            content=content,
+        )
+
+    def create_thread(
+        self,
+        channel_id: str,
+        title: str,
+        content: str,
+    ) -> CreatedThread:
+        starter = self._post(
+            f"/channels/{channel_id}/messages",
+            {"content": _truncate_discord(content)},
+        )
+        message_id = str(starter["id"])
+        thread = self._post(
+            f"/channels/{channel_id}/messages/{message_id}/threads",
+            {"name": title[:100], "auto_archive_duration": 10080},
+        )
+        return CreatedThread(
+            channel_id=str(channel_id),
+            thread_id=str(thread["id"]),
+            message_id=message_id,
+            title=title[:100],
+            initial_content=content,
+        )
+
+    def post_thread_reply(self, thread_id: str, content: str) -> ThreadReply:
+        sent = self._post(
+            f"/channels/{thread_id}/messages",
+            {"content": _truncate_discord(content)},
+        )
+        return ThreadReply(
+            thread_id=str(thread_id),
+            message_id=str(sent["id"]),
+            content=content,
+        )
 
 
 class DiscordPyAdapter:

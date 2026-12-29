@@ -333,7 +333,7 @@ def test_docker_sandbox_full_isolation_and_all_uds_tools_smoke(
                 assert ro_root.returncode != 0
 
                 ro_method = session.exec(
-                    ["python3", "-c", "open('/workspace/method/CLAUDE.md', 'a').write('x')"]
+                    ["python3", "-c", "open('/workspace/method/AGENTS.md', 'a').write('x')"]
                 )
                 assert ro_method.returncode != 0
 

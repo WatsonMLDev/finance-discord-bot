@@ -40,3 +40,13 @@ def default_ro_role() -> str:
 
 def default_ro_password() -> str | None:
     return os.environ.get("FINANCE_RO_PASSWORD")
+
+
+def default_run_dir() -> Path | None:
+    env_val = (os.environ.get("FINANCE_RUN_DIR") or "").strip()
+    return Path(env_val).expanduser().resolve() if env_val else None
+
+
+def default_host_method_dir() -> Path | None:
+    env_val = (os.environ.get("FINANCE_HOST_METHOD_DIR") or "").strip()
+    return Path(env_val).expanduser().resolve() if env_val else None

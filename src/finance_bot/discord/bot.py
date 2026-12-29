@@ -51,6 +51,100 @@ class ChatTurnOutcome:
     conflict_thread: CreatedThread | None = None
 
 
+def post_unposted_inquiries(
+    admin_dsn: str,
+    discord: DiscordAdapter,
+    inquiries_channel_id: str,
+    *,
+    max_threads: int = 5,
+    session_store: AgentSessionStore | None = None,
+) -> tuple[list[CreatedThread], int, PostedMessage | None]:
+    """Post up to max_threads dedicated #inquiries threads for open Inquiries without threads."""
+    store = session_store or AgentSessionStore(admin_dsn)
+    with psycopg.connect(admin_dsn, row_factory=dict_row) as conn:
+        unposted = conn.execute(
+            """
+            SELECT i.inquiry_id::text AS inquiry_id,
+                   i.entry_id::text AS entry_id,
+                   i.transfer_id::text AS transfer_id,
+                   i.kind,
+                   i.reason,
+                   e.amount,
+                   e.date,
+                   COALESCE(e.merchant_display, e.merchant_name, e.plaid_name, e.original_description) AS label
+            FROM inquiries i
+            LEFT JOIN ledger_entries e ON e.entry_id = i.entry_id
+            WHERE i.status = 'open'
+              AND i.discord_thread_id IS NULL
+            ORDER BY i.created_at ASC, e.date ASC NULLS LAST, e.plaid_transaction_id ASC NULLS LAST, i.inquiry_id ASC
+            """
+        ).fetchall()
+
+    to_post = unposted[:max_threads]
+    overflow = max(0, len(unposted) - max_threads)
+    created_threads: list[CreatedThread] = []
+
+    for row in to_post:
+        label = row["label"] or row["kind"]
+        amt_str = (
+            f"${abs(Decimal(str(row['amount']))):,.2f}"
+            if row.get("amount") is not None
+            else ""
+        )
+        date_str = str(row["date"]) if row.get("date") is not None else ""
+        title = f"[Inquiry] {label} {amt_str}".strip()[:95]
+        body = (
+            f"**Inquiry** (`{row['kind']}`)\n"
+            f"- Entry: `{row['entry_id'] or row['transfer_id']}`\n"
+            f"- Merchant / Description: {label}\n"
+            + (f"- Amount: {amt_str} on {date_str}\n" if amt_str else "")
+            + f"- Reason: {row['reason']}\n\n"
+            "Reply in this thread to annotate, classify, flag, or confirm a Recognition Pattern."
+        )
+        thread = discord.create_thread(
+            inquiries_channel_id,
+            title,
+            body,
+        )
+        with psycopg.connect(admin_dsn) as conn:
+            with conn.transaction():
+                conn.execute(
+                    """
+                    UPDATE inquiries
+                    SET discord_channel_id = %s,
+                        discord_thread_id = %s,
+                        discord_message_id = %s
+                    WHERE inquiry_id = %s
+                    """,
+                    (
+                        inquiries_channel_id,
+                        thread.thread_id,
+                        thread.message_id,
+                        row["inquiry_id"],
+                    ),
+                )
+        store.create_session(
+            stage="inquiry",
+            discord_channel_id=inquiries_channel_id,
+            discord_thread_id=thread.thread_id,
+            inquiry_id=row["inquiry_id"],
+        )
+        created_threads.append(thread)
+
+    overflow_msg: PostedMessage | None = None
+    if overflow > 0:
+        overflow_msg = discord.post_message(
+            inquiries_channel_id,
+            (
+                f"Posted {len(created_threads)} Inquiry threads (cap: {max_threads} per sync). "
+                f"**{overflow}** additional open Inquiries remain queued for the next sync or "
+                "can be inspected via `#chat`."
+            ),
+        )
+
+    return created_threads, overflow, overflow_msg
+
+
 class FinanceDiscordBot:
     """Stateless 4-channel Discord coordinator backed by Postgres and HostAgentOrchestrator."""
 
@@ -113,88 +207,13 @@ class FinanceDiscordBot:
 
     def post_unposted_inquiries(self, *, max_threads: int = 5) -> tuple[list[CreatedThread], int, PostedMessage | None]:
         """Post up to max_threads dedicated #inquiries threads for open Inquiries without threads."""
-        with psycopg.connect(self.admin_dsn, row_factory=dict_row) as conn:
-            unposted = conn.execute(
-                """
-                SELECT i.inquiry_id::text AS inquiry_id,
-                       i.entry_id::text AS entry_id,
-                       i.transfer_id::text AS transfer_id,
-                       i.kind,
-                       i.reason,
-                       e.amount,
-                       e.date,
-                       COALESCE(e.merchant_display, e.merchant_name, e.plaid_name, e.original_description) AS label
-                FROM inquiries i
-                LEFT JOIN ledger_entries e ON e.entry_id = i.entry_id
-                WHERE i.status = 'open'
-                  AND i.discord_thread_id IS NULL
-                ORDER BY i.created_at ASC, i.inquiry_id ASC
-                """
-            ).fetchall()
-
-        to_post = unposted[:max_threads]
-        overflow = max(0, len(unposted) - max_threads)
-        created_threads: list[CreatedThread] = []
-
-        for row in to_post:
-            label = row["label"] or row["kind"]
-            amt_str = (
-                f"${abs(Decimal(str(row['amount']))):,.2f}"
-                if row.get("amount") is not None
-                else ""
-            )
-            date_str = str(row["date"]) if row.get("date") is not None else ""
-            title = f"[Inquiry] {label} {amt_str}".strip()[:95]
-            body = (
-                f"**Inquiry** (`{row['kind']}`)\n"
-                f"- Entry: `{row['entry_id'] or row['transfer_id']}`\n"
-                f"- Merchant / Description: {label}\n"
-                + (f"- Amount: {amt_str} on {date_str}\n" if amt_str else "")
-                + f"- Reason: {row['reason']}\n\n"
-                "Reply in this thread to annotate, classify, flag, or confirm a Recognition Pattern."
-            )
-            thread = self.discord.create_thread(
-                self.channels.inquiries_channel_id,
-                title,
-                body,
-            )
-            with psycopg.connect(self.admin_dsn) as conn:
-                with conn.transaction():
-                    conn.execute(
-                        """
-                        UPDATE inquiries
-                        SET discord_channel_id = %s,
-                            discord_thread_id = %s,
-                            discord_message_id = %s
-                        WHERE inquiry_id = %s
-                        """,
-                        (
-                            self.channels.inquiries_channel_id,
-                            thread.thread_id,
-                            thread.message_id,
-                            row["inquiry_id"],
-                        ),
-                    )
-            self.session_store.create_session(
-                stage="inquiry",
-                discord_channel_id=self.channels.inquiries_channel_id,
-                discord_thread_id=thread.thread_id,
-                inquiry_id=row["inquiry_id"],
-            )
-            created_threads.append(thread)
-
-        overflow_msg: PostedMessage | None = None
-        if overflow > 0:
-            overflow_msg = self.discord.post_message(
-                self.channels.inquiries_channel_id,
-                (
-                    f"Posted {len(created_threads)} Inquiry threads (cap: {max_threads} per sync). "
-                    f"**{overflow}** additional open Inquiries remain queued for the next sync or "
-                    "can be inspected via `#chat`."
-                ),
-            )
-
-        return created_threads, overflow, overflow_msg
+        return post_unposted_inquiries(
+            self.admin_dsn,
+            self.discord,
+            self.channels.inquiries_channel_id,
+            max_threads=max_threads,
+            session_store=self.session_store,
+        )
 
     def sync_and_post_inquiries(
         self,

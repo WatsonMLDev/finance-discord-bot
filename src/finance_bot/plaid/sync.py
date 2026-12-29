@@ -11,6 +11,12 @@ from typing import Any
 import psycopg
 from psycopg.types.json import Jsonb
 
+from finance_bot.budget.inquiries import (
+    INQUIRY_KIND_HOLD_AMBIGUOUS,
+    INQUIRY_KIND_HOLD_DRIFT,
+    INQUIRY_KIND_REMOVED_HOLD_WITH_CONTEXT,
+    INQUIRY_KIND_TRANSFER_CANDIDATE,
+)
 from finance_bot.plaid.client import PlaidClient
 
 HOLD_DATE_WINDOW_DAYS = 5
@@ -495,7 +501,7 @@ def _reconcile_posted_hold(
         _open_inquiry_if_not_exists(
             conn,
             entry_id=posted_entry_id,
-            kind="hold_reconciliation_ambiguous",
+            kind=INQUIRY_KIND_HOLD_AMBIGUOUS,
             reason=(
                 f"Posted Transaction ({tx['transaction_id']}, {posted_amount}) matched "
                 f"{len(candidates)} Pending Hold candidates ({cand_ids}); left separate for review."
@@ -528,7 +534,7 @@ def _reconcile_posted_hold(
     _open_inquiry_if_not_exists(
         conn,
         entry_id=posted_entry_id,
-        kind="hold_drift_out_of_tolerance",
+        kind=INQUIRY_KIND_HOLD_DRIFT,
         reason=(
             f"Posted Transaction ({tx['transaction_id']}, {posted_amount}) drifted outside "
             f"tolerance from Pending Hold ({hold[1]}, {hold[2]}); left separate for review."
@@ -598,7 +604,7 @@ def _process_removed_transaction(conn: psycopg.Connection, removed_item: dict[st
         _open_inquiry_if_not_exists(
             conn,
             entry_id=entry_id,
-            kind="removed_hold_with_context",
+            kind=INQUIRY_KIND_REMOVED_HOLD_WITH_CONTEXT,
             reason=(
                 f"Pending Hold ({plaid_tx_id}) disappeared via Plaid removed without settling "
                 "while carrying an existing Annotation or Flag."
@@ -786,7 +792,7 @@ def _pair_internal_transfers(
             _open_inquiry_if_not_exists(
                 conn,
                 entry_id=out_id,
-                kind="transfer_candidate",
+                kind=INQUIRY_KIND_TRANSFER_CANDIDATE,
                 reason=(
                     f"Multiple equally-strong Internal Transfer candidates matched for "
                     f"entry {out_id}; left unpaired for confirmation."
@@ -799,7 +805,7 @@ def _pair_internal_transfers(
             _open_inquiry_if_not_exists(
                 conn,
                 entry_id=out_id,
-                kind="transfer_candidate",
+                kind=INQUIRY_KIND_TRANSFER_CANDIDATE,
                 reason=(
                     f"Candidate Internal Transfer ({out_plaid_id} -> {in_plaid_id}, "
                     f"entries {out_id} / {in_id}) within {TRANSFER_WINDOW_DAYS} days without "
