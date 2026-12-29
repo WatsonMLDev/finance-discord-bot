@@ -11,6 +11,7 @@ from typing import Any
 
 import yaml
 
+from finance_bot.budget.config import validate_budget_and_rules
 from finance_bot.workspace.assembler import snapshot_vault_tree
 
 CATEGORY_SLUG_RE = re.compile(r"^[a-z0-9-]+/[a-z0-9-]+$")
@@ -110,97 +111,6 @@ def _check_keep_out_hygiene(vault_root: Path) -> list[ValidationIssue]:
                     )
                 )
     return issues
-
-
-def _check_budget_yaml(vault_root: Path) -> tuple[list[ValidationIssue], set[str]]:
-    issues: list[ValidationIssue] = []
-    valid_categories: set[str] = set()
-
-    budget_dir = vault_root / "budget"
-    if budget_dir.is_dir():
-        for yaml_file in sorted(budget_dir.glob("*.y*ml")):
-            rel_path = yaml_file.relative_to(vault_root).as_posix()
-            try:
-                yaml.safe_load(yaml_file.read_text(encoding="utf-8"))
-            except yaml.YAMLError as exc:
-                issues.append(
-                    ValidationIssue(
-                        path=rel_path,
-                        code="invalid_yaml",
-                        message=f"YAML parse error: {exc}",
-                    )
-                )
-
-    budget_path = budget_dir / "budget.yaml"
-    if not budget_path.is_file():
-        issues.append(
-            ValidationIssue(
-                path="budget/budget.yaml",
-                code="missing_budget_yaml",
-                message="budget/budget.yaml is required",
-            )
-        )
-        return issues, valid_categories
-
-    try:
-        data = yaml.safe_load(budget_path.read_text(encoding="utf-8"))
-    except yaml.YAMLError:
-        return issues, valid_categories
-
-    if not isinstance(data, dict):
-        issues.append(
-            ValidationIssue(
-                path="budget/budget.yaml",
-                code="invalid_budget_schema",
-                message="budget/budget.yaml root must be a YAML mapping",
-            )
-        )
-        return issues, valid_categories
-
-    categories = data.get("categories")
-    if not isinstance(categories, dict) or not categories:
-        issues.append(
-            ValidationIssue(
-                path="budget/budget.yaml",
-                code="invalid_budget_schema",
-                message="budget/budget.yaml must define a non-empty 'categories' mapping",
-            )
-        )
-        return issues, valid_categories
-
-    for slug, cfg in categories.items():
-        if not isinstance(slug, str) or not CATEGORY_SLUG_RE.match(slug):
-            issues.append(
-                ValidationIssue(
-                    path="budget/budget.yaml",
-                    code="invalid_category_slug",
-                    message=f"category '{slug}' must match two-level 'category/subcategory' slug",
-                )
-            )
-        else:
-            valid_categories.add(slug)
-
-        if not isinstance(cfg, dict):
-            issues.append(
-                ValidationIssue(
-                    path="budget/budget.yaml",
-                    code="invalid_category_config",
-                    message=f"category '{slug}' config must be a mapping",
-                )
-            )
-            continue
-
-        bucket = cfg.get("bucket")
-        if bucket not in VALID_BUCKETS:
-            issues.append(
-                ValidationIssue(
-                    path="budget/budget.yaml",
-                    code="invalid_category_bucket",
-                    message=f"category '{slug}' has invalid bucket '{bucket}' (expected one of {sorted(VALID_BUCKETS)})",
-                )
-            )
-
-    return issues, valid_categories
 
 
 def _canonical_match_key(match_obj: dict[str, Any]) -> str:
@@ -368,7 +278,7 @@ class VaultValidator:
         issues: list[ValidationIssue] = []
 
         issues.extend(_check_keep_out_hygiene(root))
-        budget_issues, valid_categories = _check_budget_yaml(root)
+        budget_issues, valid_categories = validate_budget_and_rules(root)
         issues.extend(budget_issues)
         issues.extend(_check_patterns(root, valid_categories))
 
