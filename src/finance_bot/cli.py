@@ -1,19 +1,29 @@
-"""CLI entrypoint for finance-bot (db migrate, vault init)."""
+"""CLI entrypoint for finance-bot (db migrate, vault init, sync, digest, bot run)."""
 
 from __future__ import annotations
 
 import argparse
-import sys
 from collections.abc import Sequence
+from datetime import date
+import os
+import sys
 
 from finance_bot.config import (
     default_database_url,
+    default_method_dir,
     default_ro_password,
     default_ro_role,
     default_vault_dir,
 )
 from finance_bot.db.migrations import apply_migrations
 from finance_bot.vault.init import init_vault
+
+
+def _default_ro_dsn(admin_dsn: str) -> str:
+    env_ro = os.environ.get("DATABASE_RO_URL")
+    if env_ro:
+        return env_ro
+    return admin_dsn
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -61,6 +71,61 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Override Method templates directory",
     )
 
+    # sync subcommand (pattern matching + inquiry trigger evaluation)
+    sync_parser = subparsers.add_parser(
+        "sync",
+        help="Run Recognition Pattern matching and Inquiry trigger evaluation",
+    )
+    sync_parser.add_argument(
+        "--database-url",
+        default=default_database_url(),
+        help="Admin Postgres connection URL (default: DATABASE_URL env var)",
+    )
+    sync_parser.add_argument(
+        "--vault-dir",
+        default=None,
+        help="Private Vault directory (default: FINANCE_VAULT_DIR env var)",
+    )
+
+    # digest subcommand (weekly / monthly)
+    digest_parser = subparsers.add_parser("digest", help="Generate weekly or monthly #digests")
+    digest_sub = digest_parser.add_subparsers(dest="digest_command", required=True)
+
+    weekly_parser = digest_sub.add_parser("weekly", help="Generate weekly spending snapshot")
+    weekly_parser.add_argument("--database-url", default=default_database_url())
+    weekly_parser.add_argument("--vault-dir", default=None)
+    weekly_parser.add_argument(
+        "--as-of",
+        default=None,
+        help="Snapshot date YYYY-MM-DD (default: today)",
+    )
+
+    monthly_parser = digest_sub.add_parser("monthly", help="Generate monthly close-out digest")
+    monthly_parser.add_argument("--database-url", default=default_database_url())
+    monthly_parser.add_argument("--vault-dir", default=None)
+    monthly_parser.add_argument("--year", type=int, required=True)
+    monthly_parser.add_argument("--month", type=int, required=True)
+    monthly_parser.add_argument(
+        "--as-of",
+        default=None,
+        help="Pattern health as-of date YYYY-MM-DD (default: end of month)",
+    )
+
+    # bot subcommand
+    bot_parser = subparsers.add_parser("bot", help="Discord bot runtime")
+    bot_sub = bot_parser.add_subparsers(dest="bot_command", required=True)
+    run_parser = bot_sub.add_parser("run", help="Run the live 4-channel Discord bot")
+    run_parser.add_argument("--database-url", default=default_database_url())
+    run_parser.add_argument("--ro-database-url", default=None)
+    run_parser.add_argument("--vault-dir", default=None)
+    run_parser.add_argument("--method-dir", default=None)
+    run_parser.add_argument(
+        "--sandbox",
+        choices=("docker", "local"),
+        default=os.environ.get("FINANCE_SANDBOX_RUNTIME", "docker"),
+        help="Sandbox runtime adapter (default: docker)",
+    )
+
     return parser
 
 
@@ -93,6 +158,101 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Vault initialized at {result.vault_dir} "
             f"(created: {len(result.created)}, skipped: {len(result.skipped)})"
         )
+        return 0
+
+    if args.command == "sync":
+        vault_dir = args.vault_dir or default_vault_dir()
+        if vault_dir is None:
+            print("Error: --vault-dir or FINANCE_VAULT_DIR must be provided.", file=sys.stderr)
+            return 2
+        from finance_bot.budget.config import load_rules
+        from finance_bot.budget.inquiries import evaluate_inquiry_triggers
+        from finance_bot.patterns.matcher import apply_patterns_to_ledger
+        from finance_bot.patterns.models import load_patterns
+
+        patterns = load_patterns(vault_dir, include_disabled=False)
+        pat_res = apply_patterns_to_ledger(args.database_url, patterns)
+        rules = load_rules(vault_dir)
+        inq_res = evaluate_inquiry_triggers(args.database_url, rules)
+        print(
+            f"Sync reconciliation complete: patterns_classified={len(pat_res.classified)}, "
+            f"inquiries_opened={len(inq_res.opened)}, overflow={inq_res.overflow_count}"
+        )
+        return 0
+
+    if args.command == "digest":
+        vault_dir = args.vault_dir or default_vault_dir()
+        if vault_dir is None:
+            print("Error: --vault-dir or FINANCE_VAULT_DIR must be provided.", file=sys.stderr)
+            return 2
+        from finance_bot.discord.digests import generate_monthly_digest, generate_weekly_digest
+
+        if args.digest_command == "weekly":
+            as_of = date.fromisoformat(args.as_of) if args.as_of else None
+            print(generate_weekly_digest(args.database_url, vault_dir, as_of=as_of))
+            return 0
+        if args.digest_command == "monthly":
+            as_of = date.fromisoformat(args.as_of) if args.as_of else None
+            print(
+                generate_monthly_digest(
+                    args.database_url,
+                    vault_dir,
+                    year=args.year,
+                    month=args.month,
+                    as_of=as_of,
+                )
+            )
+            return 0
+
+    if args.command == "bot" and args.bot_command == "run":
+        vault_dir = args.vault_dir or default_vault_dir()
+        if vault_dir is None:
+            print("Error: --vault-dir or FINANCE_VAULT_DIR must be provided.", file=sys.stderr)
+            return 2
+        token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+        if not token:
+            print("Error: DISCORD_BOT_TOKEN env var must be set.", file=sys.stderr)
+            return 2
+
+        from finance_bot.agent import HostAgentOrchestrator
+        from finance_bot.discord import (
+            DiscordChannelConfig,
+            FinanceDiscordBot,
+            run_discord_bot,
+        )
+        from finance_bot.llm import GeminiLLMClient
+        from finance_bot.sandbox import DockerSandboxRuntime, LocalSubprocessRuntime
+
+        channels = DiscordChannelConfig.from_env()
+        llm = GeminiLLMClient.from_env()
+        sandbox = (
+            DockerSandboxRuntime()
+            if args.sandbox == "docker"
+            else LocalSubprocessRuntime()
+        )
+        method_dir = args.method_dir or default_method_dir()
+        ro_dsn = args.ro_database_url or _default_ro_dsn(args.database_url)
+        orchestrator = HostAgentOrchestrator(
+            admin_dsn=args.database_url,
+            ro_dsn=ro_dsn,
+            vault_dir=vault_dir,
+            method_dir=method_dir,
+            llm_client=llm,
+            sandbox_runtime=sandbox,
+        )
+
+        def _factory(adapter: object) -> FinanceDiscordBot:
+            return FinanceDiscordBot(
+                admin_dsn=args.database_url,
+                ro_dsn=ro_dsn,
+                vault_dir=vault_dir,
+                method_dir=method_dir,
+                channels=channels,
+                discord=adapter,  # type: ignore[arg-type]
+                orchestrator=orchestrator,
+            )
+
+        run_discord_bot(token=token, bot_factory=_factory)
         return 0
 
     parser.print_help()
