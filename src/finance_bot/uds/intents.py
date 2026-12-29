@@ -27,6 +27,7 @@ VALID_MUTATION_ACTIONS: frozenset[str] = frozenset(
         "unpair-transfer",
         "open-inquiry",
         "resolve-inquiry",
+        "rollback-pattern",
     }
 )
 
@@ -212,6 +213,14 @@ def validate_and_build_intent(
         params = {
             "inquiry_id": _require_non_empty_str(payload, "inquiry_id"),
             "status": status,
+        }
+    elif action == "rollback-pattern":
+        batch_id = (payload.get("batch_id") or "").strip() or None
+        if not pattern_ref and not batch_id:
+            raise ValueError("rollback-pattern requires pattern_ref or batch_id")
+        params = {
+            "pattern_ref": pattern_ref,
+            "batch_id": batch_id,
         }
     else:
         raise KeyError(action)
@@ -771,6 +780,24 @@ def _apply_one_intent(
             "batch_id": batch_id,
             "affected_rows": 1,
             "inquiry_id": p["inquiry_id"],
+        }
+
+    if action == "rollback-pattern":
+        from finance_bot.patterns.rollback import apply_rollback_on_cursor
+
+        res = apply_rollback_on_cursor(
+            cur,
+            pattern_ref=p.get("pattern_ref") or intent.pattern_ref,
+            target_batch_id=p.get("batch_id"),
+            rollback_batch_id=batch_id,
+            run_id=effective_run_id,
+            reason=intent.reason,
+        )
+        return {
+            "intent_id": intent.intent_id,
+            "action": action,
+            "batch_id": batch_id,
+            **res,
         }
 
     raise KeyError(action)

@@ -59,11 +59,13 @@ class HostToolServer:
         admin_dsn: str,
         ro_dsn: str,
         run_id: str | None = None,
+        vault_dir: Path | str | None = None,
     ) -> None:
         self.socket_path = Path(socket_path)
         self.admin_dsn = admin_dsn
         self.ro_dsn = ro_dsn
         self.run_id = run_id
+        self.vault_dir = Path(vault_dir) if vault_dir is not None else None
         self._intent_buffer = StagedIntentBuffer()
         self._server: ThreadingUnixHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -216,6 +218,19 @@ class HostToolServer:
                         return
                     if parsed.path.startswith("/ledger_mutate/"):
                         action = parsed.path.removeprefix("/ledger_mutate/")
+                        if action == "rollback-pattern" and payload.get("dry_run"):
+                            from finance_bot.patterns.rollback import (
+                                preview_rollback_pattern,
+                            )
+
+                            preview = preview_rollback_pattern(
+                                outer.ro_dsn,
+                                pattern_ref=(payload.get("pattern_ref") or "").strip() or None,
+                                batch_id=(payload.get("batch_id") or "").strip() or None,
+                                vault_root=outer.vault_dir,
+                            )
+                            self._send_json(200, preview)
+                            return
                         intent = validate_and_build_intent(
                             action,
                             payload,

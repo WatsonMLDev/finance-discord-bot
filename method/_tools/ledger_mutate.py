@@ -6,7 +6,8 @@ are NOT committed until the host commit gate succeeds.
 
 Subcommands:
   annotate, flag, unflag, classify, bulk-reclassify, link-hold,
-  pair-transfer, unpair-transfer, open-inquiry, resolve-inquiry
+  pair-transfer, unpair-transfer, open-inquiry, resolve-inquiry,
+  rollback-pattern
 """
 
 from __future__ import annotations
@@ -156,6 +157,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_res_inq.add_argument("--status", default="resolved", choices=["resolved", "dismissed"])
     _add_audit_args(p_res_inq)
 
+    p_rb = sub.add_parser(
+        "rollback-pattern",
+        help="Preview (--dry-run) or stage a transactional Recognition Pattern rollback",
+    )
+    p_rb.add_argument("--batch-id", default=None, help="Optional audit batch UUID to roll back")
+    p_rb.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Preview affected rows and preserved manual overrides without staging a mutation",
+    )
+    _add_audit_args(p_rb)
+
     return parser
 
 
@@ -249,6 +263,8 @@ def main() -> None:
         )
     elif args.cmd == "resolve-inquiry":
         payload.update({"inquiry_id": args.inquiry_id, "status": args.status})
+    elif args.cmd == "rollback-pattern":
+        payload.update({"batch_id": args.batch_id, "dry_run": args.dry_run})
     else:
         raise ValueError(f"unsupported subcommand: {args.cmd}")
 
