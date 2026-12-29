@@ -1,0 +1,13 @@
+# Synthetic example Inquiry trigger thresholds and reconciliation rules
+inquiry_thresholds:
+  unmatched_posted_amount: 100.00
+  large_pending_hold_amount: 250.00
+  max_threads_per_sync: 5
+
+pending_hold_reconciliation:
+  max_authorized_date_gap_days: 5
+  tip_drift_pct: 0.25
+  gas_hold_max_drift_amount: 150.00
+
+internal_transfer_pairing:
+  max_posted_date_gap_days: 3

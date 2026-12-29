@@ -1,0 +1,45 @@
+# Personal top-down budget configuration (ADR 0004)
+# Categories use canonical two-level `category/subcategory` slash-slugs.
+start_date: "2026-01-01"
+currency: USD
+
+income:
+  monthly_expected: 0.00
+  sources: []
+
+categories:
+  housing/rent:
+    bucket: fixed
+    monthly: 0.00
+    autopay: true
+  utilities/internet:
+    bucket: fixed
+    monthly: 0.00
+    autopay: true
+  food/groceries:
+    bucket: variable
+    monthly: 0.00
+  food/dining:
+    bucket: variable
+    monthly: 0.00
+  food/coffee:
+    bucket: variable
+    monthly: 0.00
+  transport/fuel:
+    bucket: variable
+    monthly: 0.00
+  savings/emergency-fund:
+    bucket: goal
+    monthly: 0.00
+    rollover: true
+  debt/loan-payment:
+    bucket: debt_payoff
+    monthly: 0.00
+
+allocations:
+  # Optional rules splitting Net Income (income - fixed) across buckets
+  goal_pct: 0.0
+  debt_payoff_pct: 0.0
+  variable_pct: 100.0
+
+shared_accounts: {}

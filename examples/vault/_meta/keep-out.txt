@@ -1,0 +1,10 @@
+# Forbidden secret markers that must never appear inside the private Vault.
+# Validated by check.md before any Vault commit.
+SECRET_
+PLAID_
+DISCORD_TOKEN
+DATABASE_URL
+OPENAI_API_KEY
+ANTHROPIC_API_KEY
+GEMINI_API_KEY
+BEGIN PRIVATE KEY

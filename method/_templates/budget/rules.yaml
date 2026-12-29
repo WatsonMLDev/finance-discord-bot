@@ -1,0 +1,18 @@
+# Inquiry trigger thresholds and reconciliation tolerances (ADR 0003 & ADR 0004)
+inquiry_thresholds:
+  # Unmatched Posted Transactions with HIGH/VERY_HIGH Plaid confidence below this amount
+  # are classified silently; otherwise an Inquiry is opened.
+  unmatched_posted_amount: 100.00
+  # Pending Holds above this amount open an Inquiry immediately instead of waiting for settlement.
+  large_pending_hold_amount: 250.00
+  # Maximum new #inquiries threads posted per sync run.
+  max_threads_per_sync: 5
+
+pending_hold_reconciliation:
+  # Fuzzy match tolerances when Plaid pending_transaction_id is null
+  max_authorized_date_gap_days: 5
+  tip_drift_pct: 0.25
+  gas_hold_max_drift_amount: 150.00
+
+internal_transfer_pairing:
+  max_posted_date_gap_days: 3

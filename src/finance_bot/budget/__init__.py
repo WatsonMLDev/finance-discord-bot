@@ -1,0 +1,61 @@
+"""Budget configuration, Inquiry trigger evaluation, and side-by-side rollups (ADR 0004)."""
+
+from finance_bot.budget.config import (
+    AllocationsConfig,
+    BudgetConfig,
+    BudgetConfigError,
+    CategoryConfig,
+    IncomeConfig,
+    IncomeSource,
+    InquiryThresholds,
+    InternalTransferPairingRules,
+    PendingHoldReconciliationRules,
+    RulesConfig,
+    SharedAccountConfig,
+    load_budget,
+    load_rules,
+    validate_budget_and_rules,
+)
+from finance_bot.budget.inquiries import (
+    InquiryDecision,
+    InquiryEvaluationResult,
+    evaluate_inquiry_triggers,
+)
+from finance_bot.budget.rollups import (
+    AllocationProgress,
+    BucketRollup,
+    BudgetRollup,
+    CategoryRollup,
+    FlagSummary,
+    FlaggedEntryItem,
+    compute_budget_rollup,
+    compute_monthly_rollup,
+)
+
+__all__ = [
+    "AllocationProgress",
+    "AllocationsConfig",
+    "BucketRollup",
+    "BudgetConfig",
+    "BudgetConfigError",
+    "BudgetRollup",
+    "CategoryConfig",
+    "CategoryRollup",
+    "FlagSummary",
+    "FlaggedEntryItem",
+    "IncomeConfig",
+    "IncomeSource",
+    "InquiryDecision",
+    "InquiryEvaluationResult",
+    "InquiryThresholds",
+    "InternalTransferPairingRules",
+    "PendingHoldReconciliationRules",
+    "RulesConfig",
+    "SharedAccountConfig",
+    "compute_budget_rollup",
+    "compute_monthly_rollup",
+    "evaluate_inquiry_triggers",
+    "load_budget",
+    "load_rules",
+    "validate_budget_and_rules",
+]
