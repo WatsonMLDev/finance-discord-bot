@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "finance-bot"
+version = "0.1.0"
+description = "Personal finance and folder-agent Discord assistant"
+requires-python = ">=3.12"
+dependencies = [
+    "psycopg[binary]>=3.2.0",
+    "pyyaml>=6.0.2",
+]
+
+[project.scripts]
+finance-bot = "finance_bot.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/finance_bot"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-v"

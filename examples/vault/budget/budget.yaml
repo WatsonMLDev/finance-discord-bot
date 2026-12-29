@@ -1,0 +1,54 @@
+# Synthetic example Vault budget (zero personal financial data)
+start_date: "2026-01-01"
+currency: USD
+
+income:
+  monthly_expected: 5200.00
+  sources:
+    - name: Example Employer Payroll
+      monthly: 5200.00
+
+categories:
+  housing/rent:
+    bucket: fixed
+    monthly: 1650.00
+    autopay: true
+  utilities/internet:
+    bucket: fixed
+    monthly: 65.00
+    autopay: true
+  utilities/cloud-storage:
+    bucket: fixed
+    monthly: 9.99
+    autopay: true
+  food/groceries:
+    bucket: variable
+    monthly: 450.00
+  food/dining:
+    bucket: variable
+    monthly: 220.00
+  food/coffee:
+    bucket: variable
+    monthly: 45.00
+  transport/fuel:
+    bucket: variable
+    monthly: 140.00
+  savings/emergency-fund:
+    bucket: goal
+    monthly: 500.00
+    rollover: true
+  savings/car-maintenance:
+    bucket: goal
+    monthly: 100.00
+    rollover: true
+  debt/student-loan:
+    bucket: debt_payoff
+    monthly: 320.00
+    autopay: true
+
+allocations:
+  goal_pct: 25.0
+  debt_payoff_pct: 15.0
+  variable_pct: 60.0
+
+shared_accounts: {}
