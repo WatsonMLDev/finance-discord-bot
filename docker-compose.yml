@@ -17,5 +17,120 @@ services:
       timeout: 5s
       retries: 10
 
+  # Optional helper service to build the minimal zero-secret sandbox image locally:
+  #   docker compose --profile build-sandbox build sandbox-image
+  sandbox-image:
+    profiles: ["build-sandbox"]
+    build:
+      context: .
+      dockerfile: Dockerfile.sandbox
+    image: ${FINANCE_SANDBOX_IMAGE:-finance-bot-sandbox:local}
+    command: ["true"]
+
+  # One-shot startup bootstrap: applies pending SQL migrations, configures the
+  # read-only Postgres role, and idempotently initializes the external Vault.
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://finance:finance_dev_password@postgres:5432/finance}
+      FINANCE_RO_ROLE: ${FINANCE_RO_ROLE:-finance_ro}
+      FINANCE_RO_PASSWORD: ${FINANCE_RO_PASSWORD:-finance_ro_dev_password}
+      FINANCE_VAULT_DIR: /vault
+    volumes:
+      - ${FINANCE_VAULT_DIR:-./examples/vault}:/vault:rw
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        finance-bot db migrate
+        finance-bot vault init --vault-dir /vault
+    restart: "no"
+
+  # Host orchestrator + 4-channel Discord bot.
+  # Holds host-only secrets (Plaid, Discord, Gemini, Postgres) via `.env` and
+  # spawns ephemeral per-turn sandbox containers (`runsc` when available, else `runc`)
+  # with `--network=none`, `--read-only`, and zero ambient credentials.
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: finance-bot-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://finance:finance_dev_password@postgres:5432/finance}
+      DATABASE_RO_URL: ${DATABASE_RO_URL:-postgresql://finance_ro:finance_ro_dev_password@postgres:5432/finance}
+      FINANCE_RO_ROLE: ${FINANCE_RO_ROLE:-finance_ro}
+      FINANCE_VAULT_DIR: /vault
+      FINANCE_METHOD_DIR: /app/method
+      FINANCE_SANDBOX_RUNTIME: ${FINANCE_SANDBOX_RUNTIME:-auto}
+      FINANCE_SANDBOX_IMAGE: ${FINANCE_SANDBOX_IMAGE:-python:3.12-slim}
+      PLAID_CLIENT_ID: ${PLAID_CLIENT_ID:-}
+      PLAID_SECRET: ${PLAID_SECRET:-}
+      PLAID_ENV: ${PLAID_ENV:-production}
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
+      DISCORD_INQUIRIES_CHANNEL_ID: ${DISCORD_INQUIRIES_CHANNEL_ID:-}
+      DISCORD_VAULT_CONFLICTS_CHANNEL_ID: ${DISCORD_VAULT_CONFLICTS_CHANNEL_ID:-}
+      DISCORD_DIGESTS_CHANNEL_ID: ${DISCORD_DIGESTS_CHANNEL_ID:-}
+      DISCORD_CHAT_CHANNEL_ID: ${DISCORD_CHAT_CHANNEL_ID:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_FALLBACK_API_KEY: ${GEMINI_FALLBACK_API_KEY:-}
+      GEMINI_FALLBACK_VERTEXAI: ${GEMINI_FALLBACK_VERTEXAI:-false}
+      GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-}
+      GOOGLE_CLOUD_LOCATION: ${GOOGLE_CLOUD_LOCATION:-us-central1}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      GEMINI_FALLBACK_MODEL: ${GEMINI_FALLBACK_MODEL:-gemini-2.5-flash}
+      GEMINI_FALLBACK_COOLDOWN_SECONDS: ${GEMINI_FALLBACK_COOLDOWN_SECONDS:-60}
+    volumes:
+      - ${FINANCE_VAULT_DIR:-./examples/vault}:/vault:rw
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: ["bot", "run"]
+    healthcheck:
+      test: ["CMD", "finance-bot", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  # Optional periodic sync reconciliation loop (`docker compose --profile scheduler up -d`).
+  # For weekly/monthly #digests or finer cron control, systemd timers on the host VM
+  # are also documented in docs/deployment.md.
+  scheduler:
+    profiles: ["scheduler"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: finance-bot-scheduler
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://finance:finance_dev_password@postgres:5432/finance}
+      FINANCE_VAULT_DIR: /vault
+      PLAID_CLIENT_ID: ${PLAID_CLIENT_ID:-}
+      PLAID_SECRET: ${PLAID_SECRET:-}
+      PLAID_ENV: ${PLAID_ENV:-production}
+      FINANCE_SYNC_INTERVAL_SECONDS: ${FINANCE_SYNC_INTERVAL_SECONDS:-3600}
+    volumes:
+      - ${FINANCE_VAULT_DIR:-./examples/vault}:/vault:rw
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        while true; do
+          finance-bot sync --vault-dir /vault || true
+          sleep "${FINANCE_SYNC_INTERVAL_SECONDS:-3600}"
+        done
+
 volumes:
   finance_pgdata:

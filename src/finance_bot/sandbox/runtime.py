@@ -336,3 +336,40 @@ class DockerSandboxRuntime:
             raise
 
         return DockerSandboxSession(container_id=container_id, docker_bin=self.docker_bin)
+
+
+VALID_SANDBOX_MODES: tuple[str, ...] = ("auto", "runsc", "runc", "docker", "local")
+
+
+def resolve_sandbox_runtime(
+    mode: str | None = None,
+    *,
+    image: str | None = None,
+    docker_bin: str = "docker",
+) -> SandboxRuntime:
+    """Resolve SandboxRuntime from mode or FINANCE_SANDBOX_RUNTIME env var.
+
+    Supported modes:
+    - ``auto`` (or legacy ``docker``): Docker with auto-detected ``runsc`` -> ``runc``
+    - ``runsc``: Docker explicitly pinned to gVisor ``runsc``
+    - ``runc``: Docker explicitly pinned to standard ``runc``
+    - ``local``: Sanitized local subprocess fallback (dev/CI without Docker)
+    """
+    raw_mode = (mode if mode is not None else os.environ.get("FINANCE_SANDBOX_RUNTIME", "auto")).strip().lower()
+    if raw_mode not in VALID_SANDBOX_MODES:
+        raise ValueError(
+            f"Unsupported FINANCE_SANDBOX_RUNTIME={raw_mode!r}; "
+            f"expected one of {', '.join(VALID_SANDBOX_MODES)}"
+        )
+
+    if raw_mode == "local":
+        return LocalSubprocessRuntime()
+
+    resolved_image = image or os.environ.get("FINANCE_SANDBOX_IMAGE", "python:3.12-slim")
+    if raw_mode in {"auto", "docker"}:
+        return DockerSandboxRuntime(image=resolved_image, docker_bin=docker_bin)
+    return DockerSandboxRuntime(
+        image=resolved_image,
+        oci_runtime=raw_mode,
+        docker_bin=docker_bin,
+    )

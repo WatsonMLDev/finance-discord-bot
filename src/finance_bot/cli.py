@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from datetime import date
+import json
 import os
 import sys
 
@@ -121,9 +122,46 @@ def _build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--method-dir", default=None)
     run_parser.add_argument(
         "--sandbox",
-        choices=("docker", "local"),
-        default=os.environ.get("FINANCE_SANDBOX_RUNTIME", "docker"),
-        help="Sandbox runtime adapter (default: docker)",
+        choices=("auto", "runsc", "runc", "docker", "local"),
+        default=os.environ.get("FINANCE_SANDBOX_RUNTIME", "auto"),
+        help="Sandbox runtime adapter (default: FINANCE_SANDBOX_RUNTIME or auto)",
+    )
+
+    # healthcheck subcommand
+    hc_parser = subparsers.add_parser(
+        "healthcheck",
+        help="Verify Postgres connectivity, migrations, RO role, Vault, and Method",
+    )
+    hc_parser.add_argument(
+        "--database-url",
+        default=default_database_url(),
+        help="Admin Postgres connection URL (default: DATABASE_URL env var)",
+    )
+    hc_parser.add_argument(
+        "--ro-database-url",
+        default=os.environ.get("DATABASE_RO_URL"),
+        help="Read-only Postgres connection URL (default: DATABASE_RO_URL env var)",
+    )
+    hc_parser.add_argument(
+        "--ro-role",
+        default=default_ro_role(),
+        help="Read-only Postgres role name when --ro-database-url is omitted",
+    )
+    hc_parser.add_argument(
+        "--vault-dir",
+        default=None,
+        help="Private Vault directory (default: FINANCE_VAULT_DIR env var)",
+    )
+    hc_parser.add_argument(
+        "--method-dir",
+        default=None,
+        help="Public Method directory (default: FINANCE_METHOD_DIR or repo method/)",
+    )
+    hc_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Output machine-readable JSON health report",
     )
 
     return parser
@@ -221,15 +259,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             run_discord_bot,
         )
         from finance_bot.llm import GeminiLLMClient
-        from finance_bot.sandbox import DockerSandboxRuntime, LocalSubprocessRuntime
+        from finance_bot.sandbox import resolve_sandbox_runtime
 
         channels = DiscordChannelConfig.from_env()
         llm = GeminiLLMClient.from_env()
-        sandbox = (
-            DockerSandboxRuntime()
-            if args.sandbox == "docker"
-            else LocalSubprocessRuntime()
-        )
+        sandbox = resolve_sandbox_runtime(args.sandbox)
         method_dir = args.method_dir or default_method_dir()
         ro_dsn = args.ro_database_url or _default_ro_dsn(args.database_url)
         orchestrator = HostAgentOrchestrator(
@@ -254,6 +288,26 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         run_discord_bot(token=token, bot_factory=_factory)
         return 0
+
+    if args.command == "healthcheck":
+        from finance_bot.healthcheck import run_healthcheck
+
+        vault_dir = args.vault_dir or default_vault_dir()
+        method_dir = args.method_dir or default_method_dir()
+        report = run_healthcheck(
+            args.database_url,
+            ro_dsn=args.ro_database_url,
+            ro_role=args.ro_role,
+            vault_dir=vault_dir,
+            method_dir=method_dir,
+        )
+        if args.as_json:
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            for item in report.checks:
+                status = "PASS" if item.ok else "FAIL"
+                print(f"[{status}] {item.name}: {item.detail}")
+        return 0 if report.ok else 1
 
     parser.print_help()
     return 1
