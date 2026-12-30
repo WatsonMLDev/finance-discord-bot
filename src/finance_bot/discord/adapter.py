@@ -143,10 +143,40 @@ class FakeDiscordAdapter:
         return [r for r in self.thread_replies if r.thread_id == thread_id]
 
 
-def _truncate_discord(text: str, limit: int = 1950) -> str:
+def _split_discord_chunks(text: str, limit: int = 1950) -> list[str]:
+    """Split a long Discord message into <= limit-char chunks on line boundaries."""
+    if not text:
+        return [""]
     if len(text) <= limit:
-        return text
-    return text[: limit - 20].rstrip() + "\n... (truncated)"
+        return [text]
+
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+
+    for line in text.splitlines(keepends=True):
+        if len(line) > limit:
+            if current:
+                chunks.append("".join(current).rstrip())
+                current = []
+                current_len = 0
+            start = 0
+            while start < len(line):
+                chunks.append(line[start : start + limit].rstrip())
+                start += limit
+            continue
+
+        if current and current_len + len(line) > limit:
+            chunks.append("".join(current).rstrip())
+            current = [line]
+            current_len = len(line)
+        else:
+            current.append(line)
+            current_len += len(line)
+
+    if current:
+        chunks.append("".join(current).rstrip())
+    return [c for c in chunks if c] or [""]
 
 
 class DiscordRestAdapter:
@@ -187,13 +217,18 @@ class DiscordRestAdapter:
             raise RuntimeError(f"Discord REST {path} network error: {exc.reason}") from exc
 
     def post_message(self, channel_id: str, content: str) -> PostedMessage:
-        sent = self._post(
-            f"/channels/{channel_id}/messages",
-            {"content": _truncate_discord(content)},
-        )
+        chunks = _split_discord_chunks(content)
+        first_id = ""
+        for chunk in chunks:
+            sent = self._post(
+                f"/channels/{channel_id}/messages",
+                {"content": chunk},
+            )
+            if not first_id:
+                first_id = str(sent["id"])
         return PostedMessage(
             channel_id=str(channel_id),
-            message_id=str(sent["id"]),
+            message_id=first_id,
             content=content,
         )
 
@@ -203,31 +238,40 @@ class DiscordRestAdapter:
         title: str,
         content: str,
     ) -> CreatedThread:
+        chunks = _split_discord_chunks(content)
         starter = self._post(
             f"/channels/{channel_id}/messages",
-            {"content": _truncate_discord(content)},
+            {"content": chunks[0]},
         )
         message_id = str(starter["id"])
         thread = self._post(
             f"/channels/{channel_id}/messages/{message_id}/threads",
             {"name": title[:100], "auto_archive_duration": 10080},
         )
+        thread_id = str(thread["id"])
+        for chunk in chunks[1:]:
+            self._post(f"/channels/{thread_id}/messages", {"content": chunk})
         return CreatedThread(
             channel_id=str(channel_id),
-            thread_id=str(thread["id"]),
+            thread_id=thread_id,
             message_id=message_id,
             title=title[:100],
             initial_content=content,
         )
 
     def post_thread_reply(self, thread_id: str, content: str) -> ThreadReply:
-        sent = self._post(
-            f"/channels/{thread_id}/messages",
-            {"content": _truncate_discord(content)},
-        )
+        chunks = _split_discord_chunks(content)
+        first_id = ""
+        for chunk in chunks:
+            sent = self._post(
+                f"/channels/{thread_id}/messages",
+                {"content": chunk},
+            )
+            if not first_id:
+                first_id = str(sent["id"])
         return ThreadReply(
             thread_id=str(thread_id),
-            message_id=str(sent["id"]),
+            message_id=first_id,
             content=content,
         )
 
@@ -248,10 +292,14 @@ class DiscordPyAdapter:
             ch = self._client.get_channel(int(channel_id)) or await self._client.fetch_channel(
                 int(channel_id)
             )
-            sent = await ch.send(_truncate_discord(content))
+            first_id = ""
+            for chunk in _split_discord_chunks(content):
+                sent = await ch.send(chunk)
+                if not first_id:
+                    first_id = str(sent.id)
             return PostedMessage(
                 channel_id=str(channel_id),
-                message_id=str(sent.id),
+                message_id=first_id,
                 content=content,
             )
 
@@ -267,8 +315,11 @@ class DiscordPyAdapter:
             ch = self._client.get_channel(int(channel_id)) or await self._client.fetch_channel(
                 int(channel_id)
             )
-            starter = await ch.send(_truncate_discord(content))
+            chunks = _split_discord_chunks(content)
+            starter = await ch.send(chunks[0])
             thread = await starter.create_thread(name=title[:100])
+            for chunk in chunks[1:]:
+                await thread.send(chunk)
             return CreatedThread(
                 channel_id=str(channel_id),
                 thread_id=str(thread.id),
@@ -284,10 +335,14 @@ class DiscordPyAdapter:
             th = self._client.get_channel(int(thread_id)) or await self._client.fetch_channel(
                 int(thread_id)
             )
-            sent = await th.send(_truncate_discord(content))
+            first_id = ""
+            for chunk in _split_discord_chunks(content):
+                sent = await th.send(chunk)
+                if not first_id:
+                    first_id = str(sent.id)
             return ThreadReply(
                 thread_id=str(thread_id),
-                message_id=str(sent.id),
+                message_id=first_id,
                 content=content,
             )
 
@@ -329,11 +384,39 @@ def run_discord_bot(
             parent_id = str(message.channel.id)
             thread_id = None
 
-        await asyncio.to_thread(
-            bot.dispatch_incoming_message,
-            parent_id,
-            message.content,
-            thread_id=thread_id,
-        )
+        from finance_bot.llm import ImageAttachment
+
+        ext_mime = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+        }
+        images: list[ImageAttachment] = []
+        for att in list(getattr(message, "attachments", ()) or ())[:4]:
+            ctype = (getattr(att, "content_type", None) or "").split(";")[0].strip().lower()
+            fname = str(getattr(att, "filename", "") or "")
+            if not ctype.startswith("image/"):
+                for ext, mime in ext_mime.items():
+                    if fname.lower().endswith(ext):
+                        ctype = mime
+                        break
+            if not ctype.startswith("image/"):
+                continue
+            size = int(getattr(att, "size", 0) or 0)
+            if size > 10 * 1024 * 1024:
+                continue
+            raw = await att.read()
+            images.append(ImageAttachment(mime_type=ctype, data=raw, filename=fname))
+
+        async with message.channel.typing():
+            await asyncio.to_thread(
+                bot.dispatch_incoming_message,
+                parent_id,
+                message.content or "",
+                thread_id=thread_id,
+                images=tuple(images),
+            )
 
     client.run(token)

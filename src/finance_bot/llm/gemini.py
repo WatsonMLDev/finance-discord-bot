@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import logging
 import os
 import threading
 import time
@@ -11,25 +12,53 @@ from uuid import uuid4
 
 from finance_bot.llm.client import LLMMessage, LLMResponse, ToolCall
 
+logger = logging.getLogger(__name__)
+
 GeminiBackendFn = Callable[[list[LLMMessage], list[dict[str, Any]], str], LLMResponse]
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
-DEFAULT_COOLDOWN_SECONDS = 60.0
+DEFAULT_COOLDOWN_SECONDS = 300.0
+DEFAULT_HTTP_TIMEOUT_MS = 90_000
 
 
 def is_rate_limit_error(exc: BaseException) -> bool:
-    """Return True if exc represents an HTTP 429 / RESOURCE_EXHAUSTED rate-limit error."""
+    """Return True if exc represents a retryable 429/503/504 capacity, rate-limit, or timeout error."""
+    if isinstance(exc, TimeoutError):
+        return True
     for attr in ("code", "status_code", "status"):
         val = getattr(exc, attr, None)
-        if val == 429 or str(val).upper() in {"429", "RESOURCE_EXHAUSTED", "TOO_MANY_REQUESTS"}:
+        if val in {429, 503, 504} or str(val).upper() in {
+            "429",
+            "503",
+            "504",
+            "RESOURCE_EXHAUSTED",
+            "TOO_MANY_REQUESTS",
+            "UNAVAILABLE",
+            "DEADLINE_EXCEEDED",
+        }:
             return True
 
     msg = str(exc).upper()
-    if "RESOURCE_EXHAUSTED" in msg or "TOO MANY REQUESTS" in msg:
+    if (
+        "RESOURCE_EXHAUSTED" in msg
+        or "TOO MANY REQUESTS" in msg
+        or "503 UNAVAILABLE" in msg
+        or "504 DEADLINE_EXCEEDED" in msg
+        or "DEADLINE_EXCEEDED" in msg
+    ):
         return True
     if "429" in msg and ("RATE" in msg or "QUOTA" in msg or "HTTP" in msg or "EXHAUSTED" in msg or "ERROR" in msg):
         return True
-    if type(exc).__name__ in {"TooManyRequests", "ResourceExhausted"}:
+    if "503" in msg and ("UNAVAILABLE" in msg or "HIGH DEMAND" in msg or "OVERLOADED" in msg):
+        return True
+    if type(exc).__name__ in {
+        "TooManyRequests",
+        "ResourceExhausted",
+        "ServiceUnavailable",
+        "DeadlineExceeded",
+        "ReadTimeout",
+        "ConnectTimeout",
+    }:
         return True
     return False
 
@@ -41,6 +70,7 @@ def _make_genai_backend(
     vertexai: bool = False,
     project: str | None = None,
     location: str | None = None,
+    fail_fast: bool = False,
 ) -> GeminiBackendFn:
     """Build a lazy google-genai SDK backend callable."""
     client_holder: dict[str, Any] = {}
@@ -48,15 +78,28 @@ def _make_genai_backend(
     def _get_client() -> Any:
         if "client" not in client_holder:
             from google import genai  # type: ignore[import-untyped]
+            from google.genai import types  # type: ignore[import-untyped]
+
+            http_options: Any = None
+            if hasattr(types, "HttpOptions"):
+                opt_kwargs: dict[str, Any] = {"timeout": DEFAULT_HTTP_TIMEOUT_MS}
+                if fail_fast and hasattr(types, "HttpRetryOptions"):
+                    opt_kwargs["retry_options"] = types.HttpRetryOptions(attempts=1)
+                http_options = types.HttpOptions(**opt_kwargs)
+
+            kwargs: dict[str, Any] = {}
+            if http_options is not None:
+                kwargs["http_options"] = http_options
 
             if vertexai:
                 client_holder["client"] = genai.Client(
                     vertexai=True,
                     project=project,
                     location=location,
+                    **kwargs,
                 )
             else:
-                client_holder["client"] = genai.Client(api_key=api_key)
+                client_holder["client"] = genai.Client(api_key=api_key, **kwargs)
         return client_holder["client"]
 
     def _invoke(
@@ -76,24 +119,37 @@ def _make_genai_backend(
                     system_parts.append(msg.content)
                 continue
             if msg.role == "user":
-                contents.append(
-                    types.Content(
-                        role="user",
-                        parts=[types.Part.from_text(text=msg.content or "")],
+                user_parts: list[Any] = []
+                if msg.content or not msg.images:
+                    user_parts.append(types.Part.from_text(text=msg.content or ""))
+                for img in msg.images:
+                    user_parts.append(
+                        types.Part.from_bytes(data=img.data, mime_type=img.mime_type)
                     )
-                )
+                contents.append(types.Content(role="user", parts=user_parts))
                 continue
             if msg.role == "assistant":
                 parts: list[Any] = []
                 if msg.content:
                     parts.append(types.Part.from_text(text=msg.content))
                 for tc in msg.tool_calls:
-                    parts.append(
-                        types.Part.from_function_call(
-                            name=tc.name,
-                            args=dict(tc.arguments),
+                    if tc.thought_signature is not None:
+                        parts.append(
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    name=tc.name,
+                                    args=dict(tc.arguments),
+                                ),
+                                thought_signature=tc.thought_signature,
+                            )
                         )
-                    )
+                    else:
+                        parts.append(
+                            types.Part.from_function_call(
+                                name=tc.name,
+                                args=dict(tc.arguments),
+                            )
+                        )
                 if parts:
                     contents.append(types.Content(role="model", parts=parts))
                 continue
@@ -127,6 +183,8 @@ def _make_genai_backend(
             config_kwargs["system_instruction"] = "\n\n".join(system_parts)
         if genai_tools:
             config_kwargs["tools"] = genai_tools
+        if hasattr(types, "ThinkingConfig"):
+            config_kwargs["thinking_config"] = types.ThinkingConfig(include_thoughts=True)
 
         config = types.GenerateContentConfig(**config_kwargs) if config_kwargs else None
         resp = client.models.generate_content(
@@ -136,6 +194,7 @@ def _make_genai_backend(
         )
 
         text_chunks: list[str] = []
+        thought_chunks: list[str] = []
         tool_calls: list[ToolCall] = []
 
         candidates = getattr(resp, "candidates", None) or []
@@ -147,9 +206,21 @@ def _make_genai_backend(
                     fc_name = str(getattr(fc, "name", ""))
                     fc_args = dict(getattr(fc, "args", None) or {})
                     fc_id = str(getattr(fc, "id", None) or f"call_{uuid4().hex[:8]}")
-                    tool_calls.append(ToolCall(id=fc_id, name=fc_name, arguments=fc_args))
+                    raw_sig = getattr(part, "thought_signature", None)
+                    sig_bytes = bytes(raw_sig) if isinstance(raw_sig, (bytes, bytearray)) else None
+                    tool_calls.append(
+                        ToolCall(
+                            id=fc_id,
+                            name=fc_name,
+                            arguments=fc_args,
+                            thought_signature=sig_bytes,
+                        )
+                    )
                 elif getattr(part, "text", None):
-                    text_chunks.append(str(part.text))
+                    if getattr(part, "thought", False):
+                        thought_chunks.append(str(part.text))
+                    else:
+                        text_chunks.append(str(part.text))
         elif getattr(resp, "text", None):
             text_chunks.append(str(resp.text))
 
@@ -158,6 +229,7 @@ def _make_genai_backend(
             tool_calls=tuple(tool_calls),
             model=model,
             provider=provider_label,
+            thoughts="\n".join(thought_chunks).strip() if thought_chunks else None,
         )
 
     return _invoke
@@ -188,18 +260,6 @@ class GeminiLLMClient:
         self._lock = threading.Lock()
         self._cooldown_until: float = 0.0
 
-        if primary_backend is not None:
-            self._primary = primary_backend
-        elif primary_api_key:
-            self._primary = _make_genai_backend(
-                provider_label="gemini-primary",
-                api_key=primary_api_key,
-            )
-        else:
-            raise ValueError(
-                "GeminiLLMClient requires primary_api_key (GEMINI_API_KEY) or primary_backend"
-            )
-
         self.fallback_mode: str | None = None
         if fallback_backend is not None:
             self._fallback: GeminiBackendFn | None = fallback_backend
@@ -224,6 +284,19 @@ class GeminiLLMClient:
             self.fallback_mode = "apikey"
         else:
             self._fallback = None
+
+        if primary_backend is not None:
+            self._primary = primary_backend
+        elif primary_api_key:
+            self._primary = _make_genai_backend(
+                provider_label="gemini-primary",
+                api_key=primary_api_key,
+                fail_fast=self._fallback is not None,
+            )
+        else:
+            raise ValueError(
+                "GeminiLLMClient requires primary_api_key (GEMINI_API_KEY) or primary_backend"
+            )
 
     @property
     def has_fallback(self) -> bool:
@@ -284,6 +357,14 @@ class GeminiLLMClient:
             return self._primary(msg_list, tool_list, self.primary_model)
         except Exception as exc:
             if self._fallback is not None and is_rate_limit_error(exc):
+                logger.warning(
+                    "Gemini primary (%s) hit retryable capacity/rate-limit error; "
+                    "failing over to %s (%s) for %.0fs cooldown",
+                    self.primary_model,
+                    self.fallback_mode,
+                    self.fallback_model,
+                    self.cooldown_seconds,
+                )
                 with self._lock:
                     self._cooldown_until = self._clock() + self.cooldown_seconds
                 return self._fallback(msg_list, tool_list, self.fallback_model)

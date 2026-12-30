@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -16,21 +17,39 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any]
+    thought_signature: bytes | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "id": self.id,
             "name": self.name,
             "arguments": dict(self.arguments),
         }
+        if self.thought_signature is not None:
+            payload["thought_signature_b64"] = base64.b64encode(
+                self.thought_signature
+            ).decode("ascii")
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ToolCall:
+        sig_b64 = data.get("thought_signature_b64")
+        sig = base64.b64decode(sig_b64) if isinstance(sig_b64, str) and sig_b64 else None
         return cls(
             id=str(data["id"]),
             name=str(data["name"]),
             arguments=dict(data.get("arguments") or {}),
+            thought_signature=sig,
         )
+
+
+@dataclass(frozen=True)
+class ImageAttachment:
+    """Binary image attachment forwarded to multimodal LLM adapters."""
+
+    mime_type: str
+    data: bytes
+    filename: str = ""
 
 
 @dataclass(frozen=True)
@@ -42,6 +61,7 @@ class LLMMessage:
     tool_calls: tuple[ToolCall, ...] = ()
     tool_call_id: str | None = None
     tool_name: str | None = None
+    images: tuple[ImageAttachment, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -52,6 +72,7 @@ class LLMResponse:
     tool_calls: tuple[ToolCall, ...] = ()
     model: str | None = None
     provider: str | None = None
+    thoughts: str | None = None
 
 
 @runtime_checkable

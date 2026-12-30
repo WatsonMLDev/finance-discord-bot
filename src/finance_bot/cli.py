@@ -458,6 +458,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
     if args.command == "bot" and args.bot_command == "run":
+        import logging
+
+        log_level_name = os.environ.get("FINANCE_LOG_LEVEL", "INFO").strip().upper()
+        log_level = getattr(logging, log_level_name, logging.INFO)
+        pkg_logger = logging.getLogger("finance_bot")
+        if not pkg_logger.handlers:
+            handler = logging.StreamHandler()
+            handler.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)-8s %(name)s %(message)s")
+            )
+            pkg_logger.addHandler(handler)
+        pkg_logger.setLevel(log_level)
+        pkg_logger.propagate = False
+
         vault_dir = args.vault_dir or default_vault_dir()
         if vault_dir is None:
             print("Error: --vault-dir or FINANCE_VAULT_DIR must be provided.", file=sys.stderr)
@@ -481,6 +495,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         sandbox = resolve_sandbox_runtime(args.sandbox)
         method_dir = args.method_dir or default_method_dir()
         ro_dsn = args.ro_database_url or _default_ro_dsn(args.database_url)
+        pkg_logger.info(
+            "Starting finance-bot: sandbox=%s vault=%s gemini=%s fallback=%s",
+            type(sandbox).__name__,
+            vault_dir,
+            llm.primary_model,
+            llm.fallback_mode or "none",
+        )
         orchestrator = HostAgentOrchestrator(
             admin_dsn=args.database_url,
             ro_dsn=ro_dsn,

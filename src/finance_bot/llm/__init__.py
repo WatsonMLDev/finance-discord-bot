@@ -2,6 +2,7 @@
 
 from finance_bot.llm.client import (
     FakeLLMClient,
+    ImageAttachment,
     LLMClient,
     LLMMessage,
     LLMResponse,
@@ -13,6 +14,7 @@ from finance_bot.llm.gemini import GeminiLLMClient, is_rate_limit_error
 __all__ = [
     "FakeLLMClient",
     "GeminiLLMClient",
+    "ImageAttachment",
     "LLMClient",
     "LLMMessage",
     "LLMResponse",

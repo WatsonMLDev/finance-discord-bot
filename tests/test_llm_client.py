@@ -74,8 +74,12 @@ def test_fake_llm_client_replays_scripted_tool_and_final_turns() -> None:
 
 def test_is_rate_limit_error_detects_429_and_resource_exhausted() -> None:
     assert is_rate_limit_error(_RateLimitError("RESOURCE_EXHAUSTED", code=429))
+    assert is_rate_limit_error(_RateLimitError("503 UNAVAILABLE: high demand", code=503))
+    assert is_rate_limit_error(_RateLimitError("504 DEADLINE_EXCEEDED", code=504))
+    assert is_rate_limit_error(TimeoutError("timed out"))
     assert is_rate_limit_error(RuntimeError("HTTP 429 Too Many Requests"))
     assert is_rate_limit_error(RuntimeError("Quota exceeded: RESOURCE_EXHAUSTED"))
+    assert is_rate_limit_error(RuntimeError("503 UNAVAILABLE. This model is currently experiencing high demand."))
     assert not is_rate_limit_error(_TransientOtherError("500 INTERNAL", code=500))
     assert not is_rate_limit_error(ValueError("invalid argument"))
 

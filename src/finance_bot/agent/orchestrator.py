@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import json
+import logging
+import os
 from pathlib import Path
 import tempfile
+import time
 from typing import Any
 from uuid import uuid4
 
 from finance_bot.agent.session_store import AgentSessionStore, AgentTurn
 from finance_bot.config import default_host_method_dir, default_run_dir
-from finance_bot.llm.client import LLMClient, LLMMessage
+from finance_bot.llm.client import ImageAttachment, LLMClient, LLMMessage
 from finance_bot.sandbox.runtime import DockerSandboxRuntime, SandboxRuntime
 from finance_bot.uds.intents import WriteIntent
 from finance_bot.uds.server import HostToolServer
@@ -21,6 +25,15 @@ from finance_bot.vault.commit_gate import (
     run_turn_with_stale_retry,
 )
 from finance_bot.workspace.assembler import StagedWorkspace, WorkspaceAssembler
+
+logger = logging.getLogger(__name__)
+
+
+def _preview(text: str, limit: int = 240) -> str:
+    single = " ".join((text or "").split())
+    if len(single) <= limit:
+        return single
+    return single[: limit - 3] + "..."
 
 SANDBOX_EXEC_TOOL_SCHEMA: dict[str, Any] = {
     "name": "exec",
@@ -108,11 +121,17 @@ def load_progressive_icm_prompt(
     return "\n\n---\n\n".join(sections)
 
 
-def _turns_to_llm_messages(turns: list[AgentTurn]) -> list[LLMMessage]:
+def _turns_to_llm_messages(
+    turns: list[AgentTurn],
+    *,
+    max_history_turns: int = 24,
+) -> list[LLMMessage]:
     messages: list[LLMMessage] = []
     for turn in turns:
         if turn.role in ("user", "assistant", "system"):
             messages.append(LLMMessage(role=turn.role, content=turn.content or ""))
+    if max_history_turns > 0 and len(messages) > max_history_turns:
+        return messages[-max_history_turns:]
     return messages
 
 
@@ -129,7 +148,7 @@ class HostAgentOrchestrator:
         llm_client: LLMClient,
         sandbox_runtime: SandboxRuntime,
         commit_gate: VaultCommitGate | None = None,
-        max_tool_steps: int = 12,
+        max_tool_steps: int | None = None,
         auto_git_commit: bool = True,
         run_dir: Path | str | None = None,
         host_method_dir: Path | str | None = None,
@@ -140,6 +159,9 @@ class HostAgentOrchestrator:
         self.method_dir = Path(method_dir).resolve()
         self.llm_client = llm_client
         self.sandbox_runtime = sandbox_runtime
+        if max_tool_steps is None:
+            env_steps = os.environ.get("FINANCE_MAX_TOOL_STEPS", "").strip()
+            max_tool_steps = int(env_steps) if env_steps else 25
         self.max_tool_steps = max(1, int(max_tool_steps))
         self.run_dir: Path | None = (
             Path(run_dir).expanduser().resolve() if run_dir is not None else default_run_dir()
@@ -170,6 +192,7 @@ class HostAgentOrchestrator:
         user_message: str,
         ledger_context: dict[str, Any] | None = None,
         run_id: str | None = None,
+        images: Sequence[ImageAttachment] = (),
     ) -> TurnResult:
         """Execute one stateless turn for session_id, committing atomically via VaultCommitGate."""
         session = self.session_store.get_session(session_id)
@@ -196,14 +219,32 @@ class HostAgentOrchestrator:
             "transcript": [],
         }
 
+        image_tuple = tuple(images)
+        turn_t0 = time.monotonic()
+        logger.info(
+            "[%s] Turn start stage=%s session=%s history=%d images=%d user=%r",
+            effective_run_id,
+            session.stage,
+            session_id[:8],
+            len(prior_turns),
+            len(image_tuple),
+            _preview(user_message, 140),
+        )
+
         def _execute_attempt(staged: StagedWorkspace) -> list[WriteIntent]:
             transcript: list[ToolExecutionRecord] = []
             messages: list[LLMMessage] = [
                 LLMMessage(role="system", content=system_prompt),
                 *_turns_to_llm_messages(prior_turns),
-                LLMMessage(role="user", content=user_message),
+                LLMMessage(role="user", content=user_message, images=image_tuple),
             ]
             reply_text = ""
+            logger.info(
+                "[%s] Staged workspace base_rev=%d runtime=%s",
+                effective_run_id,
+                staged.base_rev,
+                type(self.sandbox_runtime).__name__,
+            )
 
             sock_parent: str | None = None
             if self.run_dir is not None:
@@ -236,11 +277,36 @@ class HostAgentOrchestrator:
                         socket_path,
                         method_dir=method_mount,
                     ) as sandbox:
-                        for _step in range(self.max_tool_steps):
+                        for step_idx in range(1, self.max_tool_steps + 1):
+                            logger.info(
+                                "[%s] Step %d/%d calling LLM...",
+                                effective_run_id,
+                                step_idx,
+                                self.max_tool_steps,
+                            )
+                            llm_t0 = time.monotonic()
                             resp = self.llm_client.complete(
                                 messages,
                                 tools=[SANDBOX_EXEC_TOOL_SCHEMA],
                             )
+                            llm_ms = int((time.monotonic() - llm_t0) * 1000)
+                            logger.info(
+                                "[%s] Step %d/%d LLM (%s/%s) in %dms: %d tool call(s)%s",
+                                effective_run_id,
+                                step_idx,
+                                self.max_tool_steps,
+                                resp.provider or "llm",
+                                resp.model or "default",
+                                llm_ms,
+                                len(resp.tool_calls),
+                                " (final reply)" if not resp.tool_calls else "",
+                            )
+                            if resp.thoughts:
+                                logger.info(
+                                    "[%s] Thinking:\n%s",
+                                    effective_run_id,
+                                    resp.thoughts,
+                                )
                             if not resp.tool_calls:
                                 reply_text = (resp.content or "").strip()
                                 break
@@ -255,6 +321,11 @@ class HostAgentOrchestrator:
 
                             for tc in resp.tool_calls:
                                 if tc.name != "exec":
+                                    logger.warning(
+                                        "[%s] Unsupported tool call: %s",
+                                        effective_run_id,
+                                        tc.name,
+                                    )
                                     output_payload = {
                                         "error": f"Unsupported tool: {tc.name}",
                                     }
@@ -269,7 +340,25 @@ class HostAgentOrchestrator:
                                 else:
                                     cmd = str(tc.arguments.get("command", ""))
                                     timeout = float(tc.arguments.get("timeout", 30.0))
+                                    logger.info(
+                                        "[%s] Exec: %s",
+                                        effective_run_id,
+                                        _preview(cmd, 300),
+                                    )
+                                    exec_t0 = time.monotonic()
                                     exec_res = sandbox.exec(cmd, timeout=timeout)
+                                    exec_ms = int((time.monotonic() - exec_t0) * 1000)
+                                    out_preview = _preview(
+                                        exec_res.stdout or exec_res.stderr, 220
+                                    )
+                                    logger.info(
+                                        "[%s] Exit %d (%dms)%s%s",
+                                        effective_run_id,
+                                        exec_res.returncode,
+                                        exec_ms,
+                                        " [TIMED OUT]" if exec_res.timed_out else "",
+                                        f" -> {out_preview}" if out_preview else "",
+                                    )
                                     rec = ToolExecutionRecord(
                                         tool_call_id=tc.id,
                                         tool_name=tc.name,
@@ -296,8 +385,25 @@ class HostAgentOrchestrator:
                                     )
                                 )
                         else:
+                            logger.warning(
+                                "[%s] Hit max_tool_steps=%d; requesting final summary without tools",
+                                effective_run_id,
+                                self.max_tool_steps,
+                            )
+                            messages.append(
+                                LLMMessage(
+                                    role="user",
+                                    content=(
+                                        "You have reached the tool-step limit for this turn. "
+                                        "Without calling any more tools, summarize what you "
+                                        "completed and what remains."
+                                    ),
+                                )
+                            )
+                            summary_resp = self.llm_client.complete(messages, tools=[])
                             reply_text = (
-                                "Reached maximum tool steps for this turn without a final reply."
+                                (summary_resp.content or "").strip()
+                                or "Reached maximum tool steps for this turn without a final reply."
                             )
 
                     intents = tool_server.drain_staged_intents()
@@ -315,6 +421,19 @@ class HostAgentOrchestrator:
             ledger_context=ledger_context,
             copy_method_readonly=copy_method_into_stage,
         )
+        total_ms = int((time.monotonic() - turn_t0) * 1000)
+        logger.info(
+            "[%s] Turn done in %dms (attempts=%d) commit=%s rev=%d->%d files=%s intents=%d%s",
+            effective_run_id,
+            total_ms,
+            attempts,
+            outcome.tier,
+            outcome.base_rev,
+            outcome.new_rev,
+            list(outcome.files_committed),
+            outcome.intents_applied,
+            f" reason={outcome.reason!r}" if outcome.reason else "",
+        )
 
         transcript_records: tuple[ToolExecutionRecord, ...] = tuple(attempt_state["transcript"])
         final_reply = str(attempt_state["reply_text"])
@@ -326,10 +445,15 @@ class HostAgentOrchestrator:
             final_reply = f"{final_reply}\n\n{conflict_note}".strip()
 
         # Persist user turn and assistant turn (with tool transcript + Vault rev info) in Postgres
+        persisted_user_text = user_message
+        if image_tuple:
+            labels = ", ".join(img.filename or img.mime_type for img in image_tuple)
+            tag = f"[attached image(s): {labels}]"
+            persisted_user_text = f"{user_message}\n{tag}".strip() if user_message else tag
         self.session_store.append_turn(
             session_id,
             role="user",
-            content=user_message,
+            content=persisted_user_text,
             vault_base_rev=outcome.base_rev,
         )
         tool_calls_json = (
@@ -358,9 +482,10 @@ class HostAgentOrchestrator:
         )
 
         if outcome.tier == "tier-3" and outcome.proposal_id is not None:
+            is_rolling_chat = session.stage == "chat" and session.discord_thread_id is None
             self.session_store.update_session(
                 session_id,
-                status="parked",
+                status=None if is_rolling_chat else "parked",
                 proposal_id=outcome.proposal_id,
             )
 

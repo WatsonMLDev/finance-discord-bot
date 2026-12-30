@@ -22,3 +22,9 @@ All paths below are workspace-relative; do not assume or inspect host paths.
 - Routine ledger reads: `python3 method/_tools/ledger_query.py <subcommand>`
 - Staged ledger mutations: `python3 method/_tools/ledger_mutate.py <subcommand> --reason "..."`
 - Read-only SQL escape hatch: `python3 method/_tools/sql_read.py --query "SELECT ..."`
+
+## Discord Output & Personal Preferences
+
+- Discord does **not** render Markdown pipe tables (`| a | b |`). Format summaries with clean bullet lists or fenced monospace code blocks instead.
+- Check `budget/README.md` and `budget/budget.yaml` (including `shared_accounts` and display/ordering notes) before listing accounts or summarizing spending.
+- When the user shares durable personal context or display preferences (such as joint vs. main account groupings or account sort order), save them to `budget/README.md` (and `shared_accounts` in `budget/budget.yaml` when applicable) so they persist across future turns.

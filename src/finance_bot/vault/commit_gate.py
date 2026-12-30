@@ -127,14 +127,29 @@ def _try_tier2_merge(
 
 
 def _atomic_write_text(dest: Path, content: str) -> None:
-    """Atomically write UTF-8 text to dest via a temp file in the same directory + os.replace."""
+    """Atomically write UTF-8 text to dest via a temp file in the same directory + os.replace.
+
+    Preserves existing file mode/ownership (or parent dir ownership with 0o644 for new files)
+    so host users can always read/edit Vault files written by a containerized commit gate.
+    """
     dest.parent.mkdir(parents=True, exist_ok=True)
+    existing_stat = dest.stat() if dest.exists() else None
+    parent_stat = dest.parent.stat()
+    target_mode = (existing_stat.st_mode & 0o777) if existing_stat is not None else 0o644
+    target_uid = existing_stat.st_uid if existing_stat is not None else parent_stat.st_uid
+    target_gid = existing_stat.st_gid if existing_stat is not None else parent_stat.st_gid
+
     fd, tmp_name = tempfile.mkstemp(prefix=".vault-tmp-", dir=str(dest.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
+        os.chmod(tmp_name, target_mode)
+        try:
+            os.chown(tmp_name, target_uid, target_gid)
+        except PermissionError:
+            pass
         os.replace(tmp_name, dest)
     except Exception:
         try:

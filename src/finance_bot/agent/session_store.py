@@ -131,6 +131,27 @@ class AgentSessionStore:
             ).fetchone()
             return _row_to_session(row) if row is not None else None
 
+    def find_active_channel_session(
+        self,
+        discord_channel_id: str,
+        *,
+        stage: str = "chat",
+    ) -> AgentSession | None:
+        with psycopg.connect(self.admin_dsn, row_factory=dict_row) as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM agent_sessions
+                WHERE discord_channel_id = %s
+                  AND discord_thread_id IS NULL
+                  AND stage = %s
+                  AND status = 'active'
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (discord_channel_id, stage),
+            ).fetchone()
+            return _row_to_session(row) if row is not None else None
+
     def find_session_by_inquiry(self, inquiry_id: str) -> AgentSession | None:
         with psycopg.connect(self.admin_dsn, row_factory=dict_row) as conn:
             row = conn.execute(

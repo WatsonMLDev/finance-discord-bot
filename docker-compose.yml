@@ -17,15 +17,15 @@ services:
       timeout: 5s
       retries: 10
 
-  # Optional helper service to build the minimal zero-secret sandbox image locally:
-  #   docker compose --profile build-sandbox build sandbox-image
+  # Builds the minimal zero-secret sandbox image locally as `finance-bot-sandbox:local`
+  # (distinct tag so it never overwrites upstream `python:3.12-slim`).
   sandbox-image:
-    profiles: ["build-sandbox"]
     build:
       context: .
       dockerfile: Dockerfile.sandbox
-    image: ${FINANCE_SANDBOX_IMAGE:-finance-bot-sandbox:local}
+    image: finance-bot-sandbox:local
     command: ["true"]
+    restart: "no"
 
   # One-shot startup bootstrap: applies pending SQL migrations, configures the
   # read-only Postgres role, and idempotently initializes the external Vault.
@@ -65,6 +65,8 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      sandbox-image:
+        condition: service_completed_successfully
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://finance:finance_dev_password@postgres:5432/finance}
       DATABASE_RO_URL: ${DATABASE_RO_URL:-postgresql://finance_ro:finance_ro_dev_password@postgres:5432/finance}
@@ -74,7 +76,7 @@ services:
       FINANCE_RUN_DIR: ${FINANCE_RUN_DIR:-/tmp/finance-bot-run}
       FINANCE_HOST_METHOD_DIR: ${FINANCE_HOST_METHOD_DIR:-}
       FINANCE_SANDBOX_RUNTIME: ${FINANCE_SANDBOX_RUNTIME:-auto}
-      FINANCE_SANDBOX_IMAGE: ${FINANCE_SANDBOX_IMAGE:-python:3.12-slim}
+      FINANCE_SANDBOX_IMAGE: ${FINANCE_SANDBOX_IMAGE:-finance-bot-sandbox:local}
       PLAID_CLIENT_ID: ${PLAID_CLIENT_ID:-}
       PLAID_SECRET: ${PLAID_SECRET:-}
       PLAID_ACCESS_TOKEN: ${PLAID_ACCESS_TOKEN:-}
@@ -119,6 +121,8 @@ services:
       postgres:
         condition: service_healthy
       migrate:
+        condition: service_completed_successfully
+      sandbox-image:
         condition: service_completed_successfully
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://finance:finance_dev_password@postgres:5432/finance}

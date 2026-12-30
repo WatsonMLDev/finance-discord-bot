@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -276,6 +277,8 @@ class FinanceDiscordBot:
         self,
         thread_id: str,
         user_message: str,
+        *,
+        images: Sequence[Any] = (),
     ) -> TurnResult:
         """Route a user reply in an #inquiries thread to the stateless host LLM orchestrator."""
         session = self.session_store.find_session_by_thread(thread_id)
@@ -309,6 +312,7 @@ class FinanceDiscordBot:
             session_id=session.session_id,
             user_message=user_message,
             ledger_context=ledger_ctx,
+            images=images,
         )
         self.discord.post_thread_reply(thread_id, turn_res.reply_text)
 
@@ -361,6 +365,7 @@ class FinanceDiscordBot:
         thread_id: str | None = None,
         branch_thread: bool = False,
         thread_title: str | None = None,
+        images: Sequence[Any] = (),
     ) -> ChatTurnOutcome:
         """Handle an ad-hoc #chat question or follow-up inside a branched #chat thread."""
         created_thread: CreatedThread | None = None
@@ -390,14 +395,20 @@ class FinanceDiscordBot:
             )
         else:
             active_thread_id = None
-            session = self.session_store.create_session(
+            session = self.session_store.find_active_channel_session(
+                self.channels.chat_channel_id,
                 stage="chat",
-                discord_channel_id=self.channels.chat_channel_id,
             )
+            if session is None:
+                session = self.session_store.create_session(
+                    stage="chat",
+                    discord_channel_id=self.channels.chat_channel_id,
+                )
 
         turn_res = self.orchestrator.run_turn(
             session_id=session.session_id,
             user_message=user_message,
+            images=images,
         )
 
         if active_thread_id is not None:
@@ -425,19 +436,33 @@ class FinanceDiscordBot:
         content: str,
         *,
         thread_id: str | None = None,
+        images: Sequence[Any] = (),
     ) -> Any:
         """Route an incoming Discord message event across the 4-channel topology."""
         if channel_id == self.channels.inquiries_channel_id and thread_id is not None:
-            return self.handle_inquiry_reply(thread_id, content)
+            return self.handle_inquiry_reply(thread_id, content, images=images)
 
         if channel_id == self.channels.vault_conflicts_channel_id and thread_id is not None:
             return self.handle_conflict_reply(thread_id, content)
 
         if channel_id == self.channels.chat_channel_id:
             if thread_id is not None:
-                return self.handle_chat_message(content, thread_id=thread_id)
-            branch = content.strip().lower().startswith("/thread ") or len(content) > 140
-            cleaned = content.strip()[8:].strip() if content.strip().lower().startswith("/thread ") else content
-            return self.handle_chat_message(cleaned, branch_thread=branch)
+                return self.handle_chat_message(content, thread_id=thread_id, images=images)
+            stripped = content.strip()
+            lowered = stripped.lower()
+            if lowered in {"/new", "/reset"}:
+                active = self.session_store.find_active_channel_session(
+                    self.channels.chat_channel_id,
+                    stage="chat",
+                )
+                if active is not None:
+                    self.session_store.update_session(active.session_id, status="completed")
+                return self.discord.post_message(
+                    self.channels.chat_channel_id,
+                    "Started a fresh chat session.",
+                )
+            branch = lowered.startswith("/thread ")
+            cleaned = stripped[8:].strip() if branch else content
+            return self.handle_chat_message(cleaned, branch_thread=branch, images=images)
 
         return None

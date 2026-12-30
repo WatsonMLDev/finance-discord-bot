@@ -2,6 +2,7 @@
 # Runs on the host side (outside the agent sandbox) and holds host-only credentials
 # via environment variables or Docker secrets — never baked into this image.
 FROM python:3.12-slim
+USER root
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
